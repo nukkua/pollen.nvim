@@ -1,0 +1,174 @@
+-- nvim -l tests/run.lua  (from the repo root)
+vim.opt.rtp:prepend(vim.fn.getcwd())
+local data = vim.fn.tempname()
+local pollen = require("pollen")
+pollen.setup({ data_dir = data })
+local t = pollen._t
+
+local fails, n = 0, 0
+local function test(name, fn)
+  n = n + 1
+  local ok, err = pcall(fn)
+  if not ok then
+    fails = fails + 1
+    print("FAIL " .. name .. "\n  " .. tostring(err))
+  end
+end
+local function eq(a, b, msg)
+  if not vim.deep_equal(a, b) then error((msg or "") .. "\n  expected: " .. vim.inspect(b) .. "\n  got: " .. vim.inspect(a), 2) end
+end
+
+test("setup(): core loads on first use; unknown options are rejected", function()
+  local script = vim.fn.tempname() .. ".lua"
+  vim.fn.writefile({
+    "vim.opt.rtp:prepend(" .. string.format("%q", vim.fn.getcwd()) .. ")",
+    "require('pollen').setup({ fold_above = 5 })",
+    "print('loaded: ' .. tostring(package.loaded['pollen.core'] ~= nil))",
+    "print('opt: ' .. require('pollen.config').get().fold_above)",
+    "print('bad: ' .. tostring(pcall(require('pollen').setup, { nope = 1 })))",
+  }, script)
+  local r = vim.system({ vim.v.progpath, "--clean", "--headless", "-l", script }, { text = true }):wait()
+  local out = (r.stdout or "") .. (r.stderr or "") -- headless print goes to stderr
+  eq(r.code, 0, out)
+  assert(out:find("loaded: false", 1, true), out)
+  assert(out:find("opt: 5", 1, true), out)
+  assert(out:find("bad: false", 1, true), out)
+end)
+
+local doc_lines = {
+  "@host = http://x.test", "@id=7", "", "### List", "# @name list", "GET {{host}}/items",
+  "  ?page=1", "  &q=a b", "Accept: application/json", "", "### Create", "POST {{host}}/items HTTP/1.1",
+  "Content-Type: application/json", "", '{"a":1}', "", "<> out.json", "",
+}
+
+test("parse_doc: blocks and document variables", function()
+  local d = t.parse_doc(doc_lines)
+  eq(d.vars, { host = "http://x.test", id = "7" })
+  eq(#d.blocks, 3)
+  eq(d.blocks[2].name, "List")
+  eq(d.blocks[3].s, 12)
+end)
+
+test("parse_block: method, multi-line url, headers, body", function()
+  local d = t.parse_doc(doc_lines)
+  local r = t.parse_block(doc_lines, d.blocks[2])
+  eq({ r.method, r.url, r.name }, { "GET", "{{host}}/items?page=1&q=a b", "list" })
+  eq(r.headers, { { "Accept", "application/json" } })
+  local c = t.parse_block(doc_lines, d.blocks[3])
+  eq({ c.method, c.version }, { "POST", "HTTP/1.1" })
+  eq(c.body[1], '{"a":1}')
+  assert(t.parse_block({ "# nothing" }, { s = 1, e = 1 }) == nil)
+end)
+
+test("parse_block: scripts and meta", function()
+  local l = { "# @prompt who Your name", "# @curl-insecure", "# @env-json-key tok $.a.b", "< {%", "client.log(1)", "%}",
+    "GET /x", "", "> ./check.js" }
+  local r = t.parse_block(l, { s = 1, e = #l })
+  eq(r.pre[1].code, "\nclient.log(1)\n")
+  eq(r.post[1].file, "./check.js")
+  eq(r.meta.curl, { "--insecure" })
+  eq(r.meta.json_key[1], { var = "tok", path = "$.a.b" })
+  eq(r.meta.prompt[1].var, "who")
+end)
+
+test("json_path", function()
+  local o = vim.json.decode('{"a":{"b":[10,{"c":"x"}]}}')
+  eq(t.json_path(o, "$.a.b[0]"), "10")
+  eq(t.json_path(o, "$.a.b[1].c"), "x")
+  eq(t.json_path(o, "$.nope.c"), nil)
+end)
+
+test("random helpers", function()
+  local u = require("pollen.util")
+  local a, b = u.uuid(), u.uuid()
+  assert(a:match("^%x%x%x%x%x%x%x%x%-%x%x%x%x%-4%x%x%x%-[89ab]%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$"), a)
+  assert(a ~= b)
+  local s = u.random_string(64, "abc")
+  eq(#s, 64)
+  assert(not s:find("[^abc]"))
+  assert(u.random_string(24, "ABCDEFGHIJKLMNOP") ~= u.random_string(24, "ABCDEFGHIJKLMNOP"))
+  for _ = 1, 50 do local v = u.randint(9); assert(v >= 0 and v <= 9) end
+end)
+
+test("curl_config escapes quotes and drops newlines", function()
+  local p = require("pollen.util").curl_config({ { "X-A", 'q"u\\o\r\nte' }, { "Empty", "" } }, "u:p")
+  local got = vim.fn.readfile(p)
+  os.remove(p)
+  eq(got, { 'header = "X-A: q\\"u\\\\ote"', 'header = "Empty;"', 'user = "u:p"' })
+end)
+
+test("expander: vars, nesting, unresolved", function()
+  local x = t.expander({ a = "1", b = "{{a}}2" }, vim.fn.getcwd(), {})
+  eq(x("{{b}}/{{a}}/{{missing}}"), "12/1/{{missing}}")
+  assert(x("{{$uuid}}"):match("^%x+%-"))
+end)
+
+test("build: basic auth, relative host, urlencoded body", function()
+  local r = t.parse_block({ "POST /p", "Host: h.test:81", "Authorization: Basic al:ice", "Content-Type: application/x-www-form-urlencoded",
+    "", "a=1", "&b=2" }, { s = 1, e = 7 })
+  local req = t.build(r, {}, vim.fn.getcwd(), {})
+  eq(req.url, "http://h.test:81/p")
+  eq(t.header(req.headers, "Authorization"), "Basic " .. vim.base64.encode("al:ice"))
+  eq(req.body, "a=1&b=2")
+  local d = t.build(t.parse_block({ "GET http://z.test/", "Authorization: Digest u p" }, { s = 1, e = 2 }), {}, vim.fn.getcwd(), {})
+  eq(d.user, "u:p")
+  eq(d.curl, { "--digest" })
+  eq(d.headers, {})
+end)
+
+test("auth.refs", function()
+  eq(require("pollen.auth").refs('{{$auth.token("a")}} x {{ $auth.idToken(\'b\') }} {{$auth.token("a")}}'), { "a", "b" })
+end)
+
+-- end to end: a throwaway server on localhost, a real curl
+local function serve(handler)
+  local srv = vim.uv.new_tcp()
+  srv:bind("127.0.0.1", 0)
+  srv:listen(8, function()
+    local c = vim.uv.new_tcp()
+    srv:accept(c)
+    local buf = ""
+    c:read_start(function(_, chunk)
+      if not chunk then return c:close() end
+      buf = buf .. chunk
+      local head, rest = buf:match("^(.-)\r\n\r\n(.*)$")
+      if not head then return end
+      local len = tonumber(head:lower():match("content%-length: (%d+)")) or 0
+      if #rest < len then return end
+      local body = handler(head, rest)
+      c:write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"):format(#body, body),
+        function() c:close() end)
+    end)
+  end)
+  return srv, srv:getsockname().port
+end
+
+test("send: end to end through curl (headers via -K, body via stdin, named response chaining)", function()
+  local seen
+  local srv, port = serve(function(head, body)
+    seen = { head = head, body = body }
+    return vim.json.encode({ token = "abc", n = 1 })
+  end)
+  local dir = vim.fn.tempname()
+  vim.fn.mkdir(dir, "p")
+  vim.cmd("edit " .. dir .. "/t.http")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, {
+    "### login", "# @name login", ("POST http://127.0.0.1:%d/login"):format(port),
+    "Authorization: Bearer s3cret", "Content-Type: application/json", "", '{"u":"x"}',
+    "", "### me", ("GET http://127.0.0.1:%d/me"):format(port), "Authorization: Bearer {{login.response.body.$.token}}",
+  })
+  pollen.run_all()
+  local S = pollen._state
+  assert(vim.wait(10000, function() return #S.history == 2 and not S.history[2].pending end), "timed out: " .. vim.inspect(S.history))
+  srv:close()
+  for _, e in ipairs(S.history) do assert(not e.error, e.error) end
+  eq(S.history[1].status, "HTTP/1.1 200 OK")
+  assert(seen.head:find("Authorization: Bearer abc", 1, true), seen.head) -- 2nd request used the 1st response
+  eq(vim.json.decode(S.history[1].body).n, 1)
+  local lines = vim.api.nvim_buf_get_lines(vim.fn.bufnr("pollen://response"), 0, -1, false)
+  assert(#lines > 0)
+  eq(vim.uv.fs_stat(data .. "/cookies.txt").mode % 512, 384) -- 0600
+end)
+
+print(("%d tests, %d failed"):format(n, fails))
+os.exit(fails == 0 and 0 or 1)

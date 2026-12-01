@@ -1,0 +1,110 @@
+*pollen.txt*  REST client for .http files, on curl
+
+==============================================================================
+CONTENTS                                                    *pollen-contents*
+
+  1. Introduction ................................................ |pollen|
+  2. Setup ................................................. |pollen-setup|
+  3. Commands ........................................... |pollen-commands|
+  4. Response window ..................................... |pollen-response|
+  5. File format ......................................... |pollen-format|
+  6. Scripts ............................................. |pollen-scripts|
+  7. OAuth2 ................................................ |pollen-auth|
+  8. Security ........................................... |pollen-security|
+  9. Highlights ...................................... |pollen-highlights|
+
+==============================================================================
+1. INTRODUCTION                                                      *pollen*
+
+Pollen sends the requests in `.http` files with curl and shows the response
+in a split. Requests never block the editor. Requirements: Neovim 0.12+, curl
+7.70+. Optional: `jq`, `node` (JavaScript scripts), `openssl` (JWT
+assertions). Run `:checkhealth pollen`. See the README for the full file
+format; this page is a summary.
+
+==============================================================================
+2. SETUP                                                       *pollen-setup*
+
+`setup()` is optional and cheap: the client loads on first use. Options are
+merged shallowly (a table you pass replaces the whole option): >lua
+
+  require("pollen").setup({
+    data_dir = vim.fn.stdpath("data") .. "/pollen", -- cookies, script globals
+    split = "botright vsplit",    -- how the response window opens
+    fold_above = 200,             -- non-JSON responses longer than this fold
+    send_on_enter = true,         -- <CR> sends in http buffers
+    filetypes = { "http" },       -- where send_on_enter applies
+  })
+<
+No global keymaps are set. From Lua: `require("pollen").run()` works in normal
+and visual mode, `run_all()`, `replay()`, `set_env(name?)`, `scratchpad()`,
+`auth()`, `clear_globals()`.
+
+==============================================================================
+3. COMMANDS                                                 *pollen-commands*
+
+:Pollen [send]          Send the request under the cursor. With a range,
+                        send every request the range touches.
+:Pollen all             Send every request in the file; stops at a failure.
+:Pollen replay          Send the last thing again.
+:Pollen env [name]      Pick (or set) the environment.
+:Pollen scratch         Open a scratch .http buffer.
+:Pollen auth            OAuth2 manager and script globals.
+:Pollen clear           Forget script globals.
+
+==============================================================================
+4. RESPONSE WINDOW                                          *pollen-response*
+
+  B body   H headers   A all   V verbose   S stats   O script output
+  F jq filter   [ ] history   X clear history   <CR> jump to request
+  <C-c> cancel   q close   ? help
+
+==============================================================================
+5. FILE FORMAT                                                *pollen-format*
+
+  - Requests are separated by `###`; `#` and `//` lines are comments.
+  - `@name = value` defines a variable; `{{name}}` uses it.
+  - Continue a URL on lines starting with `?` or `&`.
+  - `< ./file` includes a file in the body; `>> ./out` saves the response.
+  - `{{Name.response.body.$.path}}` reads a named request's response.
+  - Built-ins: `{{$uuid}}` `{{$timestamp}}` `{{$date}}` `{{$randomInt}}`.
+  - `http-client.env.json` / `http-client.private.env.json` define
+    environments (`:Pollen env`); `$shared` applies to all.
+  - Meta comments: `@name` `@prompt` `@secret` `@env-json-key`
+    `@env-header-key` `@jq` `@delay` `@curl-<flag>`.
+
+==============================================================================
+6. SCRIPTS                                                   *pollen-scripts*
+
+`< {% ... %}` runs before the request and `> {% ... %}` after it; `< ./x.js`
+and `> ./x.lua` run files. JavaScript uses `node`; `-- lua` scripts and .lua
+files run in Neovim. API: `client.global`, `client.log`, `client.test`,
+`client.assert`, `request.variables`, `request.environment`, `response`.
+
+Scripts run with your privileges. Only send requests from files you trust.
+
+==============================================================================
+7. OAUTH2                                                      *pollen-auth*
+
+Configs live under `<env>.Security.Auth.<id>` in http-client.env.json; tokens
+are saved to http-client.private.env.json (keep it out of version control).
+Use `{{$auth.token("id")}}` / `{{$auth.idToken("id")}}`. Grant types:
+Authorization Code (PKCE), Implicit, Client Credentials, Password, Device
+Authorization.
+
+==============================================================================
+8. SECURITY                                                 *pollen-security*
+
+Headers and credentials reach curl through a private temp file, not argv
+(except the client secret of an HS256 JWT assertion, passed to openssl).
+cookies.txt, globals.json and the private env file are created 0600. OAuth
+state, PKCE verifiers and `{{$uuid}}` use the OS random source.
+
+==============================================================================
+9. HIGHLIGHTS                                              *pollen-highlights*
+
+Defined with `default`, linked to common groups; override in your colorscheme:
+PollenAuthBorder PollenAuthTitle PollenAuthKey PollenAuthId PollenAuthProject
+PollenAuthValid PollenAuthExpired PollenAuthCursor
+
+vim:tw=78:ts=8:ft=help:norl:
