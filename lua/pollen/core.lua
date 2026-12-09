@@ -312,12 +312,43 @@ end
 
 function M.foldexpr(lnum) return fold_levels[lnum] or "=" end
 
--- `"data": { … }  58 lines`
+-- `"data": { … }  58 lines`, the first line keeps its syntax/treesitter colors
 function M.foldtext()
-  local first = vim.fn.getline(vim.v.foldstart)
+  local lnum = vim.v.foldstart
+  local first = vim.fn.getline(lnum)
   local close = first:match("{%s*$") and "}" or first:match("%[%s*$") and "]" or ""
   local n = vim.v.foldend - vim.v.foldstart + 1
-  return { { first, "Normal" }, { " … " .. close, "Comment" }, { ("  %d lines"):format(n), "Comment" } }
+  local ts = vim.treesitter.highlighter.active[vim.api.nvim_get_current_buf()]
+  local chunks = {}
+  for col = 1, #first do
+    local hl
+    if ts then
+      local caps = vim.treesitter.get_captures_at_pos(0, lnum - 1, col - 1)
+      hl = caps[#caps] and "@" .. caps[#caps].capture
+    else
+      hl = vim.fn.synIDattr(vim.fn.synID(lnum, col, 1), "name")
+    end
+    hl = (hl and hl ~= "") and hl or "Normal"
+    local last = chunks[#chunks]
+    if last and last[2] == hl then last[1] = last[1] .. first:sub(col, col)
+    else table.insert(chunks, { first:sub(col, col), hl }) end
+  end
+  table.insert(chunks, { " … " .. close, "Comment" })
+  table.insert(chunks, { ("  %d lines"):format(n), "Comment" })
+  return chunks
+end
+
+local ns = vim.api.nvim_create_namespace("pollen")
+
+-- status line + `Name: value`; there is no runtime http syntax, and the "all" view mixes them with the body
+local function hl_headers(buf, lines, n)
+  for i = 1, n do
+    local l, hl = lines[i], { "Identifier", "String" }
+    local k = i == 1 and #l or (l:find(":") or 0) - 1
+    if i == 1 then hl[1] = l:match(" [23]%d%d") and "DiagnosticOk" or "DiagnosticError" end
+    if k > 0 then vim.api.nvim_buf_set_extmark(buf, ns, i - 1, 0, { end_col = k, hl_group = hl[1] }) end
+    if k + 1 < #l then vim.api.nvim_buf_set_extmark(buf, ns, i - 1, k + 1, { end_col = #l, hl_group = hl[2] }) end
+  end
 end
 local views = { B = "body", H = "headers", A = "all", V = "verbose", S = "stats", O = "script output" }
 local ui_buf
@@ -349,7 +380,7 @@ local function render()
   local buf = ui_buf
   if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
   local e = S.history[S.idx]
-  local lines, ft = {}, "text"
+  local lines, ft, nh = {}, "text", 0
   if not e then
     lines = { "No responses" }
   elseif e.pending then
@@ -372,9 +403,9 @@ local function render()
     local hl = { e.status }
     for _, h in ipairs(e.headers) do table.insert(hl, h[1] .. ": " .. h[2]) end
     if S.view == "body" then lines = vim.split(body, "\r?\n")
-    elseif S.view == "headers" then lines, ft = hl, "http"
+    elseif S.view == "headers" then lines, ft, nh = hl, "http", #hl
     elseif S.view == "all" then
-      lines, ft = hl, "text"
+      lines, nh = hl, #hl -- keeps the body filetype so the body stays colored
       table.insert(lines, "")
       vim.list_extend(lines, vim.split(body, "\r?\n"))
     elseif S.view == "verbose" then lines, ft = vim.split(e.verbose, "\r?\n"), "text"
@@ -393,6 +424,8 @@ local function render()
   vim.bo[buf].modifiable = true
   vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
   vim.bo[buf].modifiable, vim.bo[buf].filetype = false, ft
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  hl_headers(buf, lines, nh)
   local win = vim.fn.bufwinid(buf)
   if win ~= -1 then
     vim.wo[win].foldenable = true

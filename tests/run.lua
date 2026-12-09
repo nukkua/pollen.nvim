@@ -167,6 +167,13 @@ test("send: end to end through curl (headers via -K, body via stdin, named respo
   eq(vim.json.decode(S.history[1].body).n, 1)
   local lines = vim.api.nvim_buf_get_lines(vim.fn.bufnr("pollen://response"), 0, -1, false)
   assert(#lines > 0)
+  -- "all" view: headers colored by extmarks, body keeps the json filetype
+  local rbuf = vim.fn.bufnr("pollen://response")
+  vim.api.nvim_buf_call(rbuf, function() vim.cmd("normal A") end)
+  eq(vim.bo[rbuf].filetype, "json")
+  local marks = vim.api.nvim_buf_get_extmarks(rbuf, vim.api.nvim_create_namespace("pollen"), 0, -1, { details = true })
+  eq(marks[1][4].hl_group, "DiagnosticOk")
+  eq(marks[2][4].hl_group, "Identifier")
   eq(vim.uv.fs_stat(data .. "/cookies.txt").mode % 512, 384) -- 0600
 end)
 
