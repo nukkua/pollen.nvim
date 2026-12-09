@@ -471,7 +471,12 @@ local function open_ui()
     map("]", function() S.idx = math.min(S.idx + 1, #S.history); render() end, "Next response")
     map("[", function() S.idx = math.max(S.idx - 1, math.min(1, #S.history)); render() end, "Previous response")
     map("X", function() S.history, S.idx = {}, 0; render() end, "Clear responses history")
-    map("q", function() vim.api.nvim_win_close(0, false) end, "Close")
+    map("q", function()
+      -- last window can't close (E444): swap to the alternate buffer instead
+      if not pcall(vim.api.nvim_win_close, 0, false) then
+        vim.cmd(vim.fn.buflisted(vim.fn.bufnr("#")) == 1 and "buffer #" or "enew")
+      end
+    end, "Close")
     map("<C-c>", cancel, "Interrupt requests")
     map("F", function()
       local e = S.history[S.idx]
