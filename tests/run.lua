@@ -174,6 +174,11 @@ test("send: end to end through curl (headers via -K, body via stdin, named respo
   local marks = vim.api.nvim_buf_get_extmarks(rbuf, vim.api.nvim_create_namespace("pollen"), 0, -1, { details = true })
   eq(marks[1][4].hl_group, "DiagnosticOk")
   eq(marks[2][4].hl_group, "Identifier")
+  -- header names padded so values line up; winbar carries the colored status
+  local hs = vim.api.nvim_buf_get_lines(rbuf, 1, 3, false)
+  eq(hs[1]:find("%S", hs[1]:find(":") + 1), hs[2]:find("%S", hs[2]:find(":") + 1))
+  local wb = vim.wo[vim.fn.bufwinid(rbuf)].winbar
+  assert(wb:find("%#DiagnosticOk# 200 OK ", 1, true), wb)
   eq(vim.uv.fs_stat(data .. "/cookies.txt").mode % 512, 384) -- 0600
 end)
 

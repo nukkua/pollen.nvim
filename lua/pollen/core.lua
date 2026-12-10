@@ -340,12 +340,18 @@ end
 
 local ns = vim.api.nvim_create_namespace("pollen")
 
+local function status_hl(status)
+  local c = (status or ""):match(" (%d)%d%d")
+  if not c then return status and "DiagnosticInfo" or "DiagnosticError" end -- SCRIPT-only blocks / curl errors
+  return c == "2" and "DiagnosticOk" or c == "3" and "DiagnosticWarn" or "DiagnosticError"
+end
+
 -- status line + `Name: value`; there is no runtime http syntax, and the "all" view mixes them with the body
 local function hl_headers(buf, lines, n)
   for i = 1, n do
     local l, hl = lines[i], { "Identifier", "String" }
     local k = i == 1 and #l or (l:find(":") or 0) - 1
-    if i == 1 then hl[1] = l:match(" [23]%d%d") and "DiagnosticOk" or "DiagnosticError" end
+    if i == 1 then hl[1] = status_hl(l) end
     if k > 0 then vim.api.nvim_buf_set_extmark(buf, ns, i - 1, 0, { end_col = k, hl_group = hl[1] }) end
     if k + 1 < #l then vim.api.nvim_buf_set_extmark(buf, ns, i - 1, k + 1, { end_col = #l, hl_group = hl[2] }) end
   end
@@ -400,8 +406,9 @@ local function render()
       if e.pretty then body, ft = e.pretty, "json" end
     elseif ct:match("html") then ft = "html"
     elseif ct:match("xml") then ft = "xml" end
-    local hl = { e.status }
-    for _, h in ipairs(e.headers) do table.insert(hl, h[1] .. ": " .. h[2]) end
+    local hl, w = { e.status }, 0
+    for _, h in ipairs(e.headers) do w = math.max(w, #h[1]) end
+    for _, h in ipairs(e.headers) do table.insert(hl, h[1] .. ":" .. (" "):rep(w - #h[1] + 1) .. h[2]) end
     if S.view == "body" then lines = vim.split(body, "\r?\n")
     elseif S.view == "headers" then lines, ft, nh = hl, "http", #hl
     elseif S.view == "all" then
@@ -419,6 +426,7 @@ local function render()
       end
       table.insert(lines, "size:          " .. (s.size_download or #e.body) .. " B")
       table.insert(lines, "remote:        " .. (s.remote_ip or "?"))
+      nh = #lines
     end
   end
   vim.bo[buf].modifiable = true
@@ -444,8 +452,15 @@ local function render()
       local active = S.view == views[k]
       table.insert(tabs, (active and "%#TabLineSel#" or "%#TabLine#") .. " " .. views[k] .. " (" .. k .. ") ")
     end
-    local info = e and not e.pending and ("%#Normal#  " .. (e.status or "error") .. " · " .. (e.ms or 0) .. " ms"
-      .. (e.post_pending and " · ⏳ script" or "")) or ""
+    local info = ""
+    if e and not e.pending then
+      local size = e.stats and e.stats.size_download or #e.body
+      size = size < 1024 and size .. " B" or ("%.1f KB"):format(size / 1024)
+      -- `%<` before the url: a narrow window truncates the url, never the status/time
+      info = ("%%#Title#  %s %%#%s# %s %%#Comment# %d ms · %s%s  %%<%%#Normal#%s"):format(e.method,
+        status_hl(e.status), (e.status or "error"):gsub("^HTTP/%S+ ", ""):gsub("%%", "%%%%"),
+        e.ms or 0, size, e.post_pending and " · ⏳ script" or "", (e.url:gsub("%%", "%%%%")))
+    end
     vim.wo[win].winbar = table.concat(tabs) .. info .. ("%=[" .. S.idx .. "/" .. #S.history .. "] ? help")
   end
 end
