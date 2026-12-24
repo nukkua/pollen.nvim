@@ -204,8 +204,18 @@ test("send: end to end through curl (headers via -K, body via stdin, named respo
   vim.g.clipboard = { name = "test", copy = { ["+"] = copy, ["*"] = copy }, paste = { ["+"] = paste, ["*"] = paste } }
   vim.api.nvim_buf_call(rbuf, function() pollen.types("Login") end)
   eq(copied[1], "export interface Login {")
-  local ts = vim.iter(vim.api.nvim_list_bufs()):find(function(b) return vim.bo[b].filetype == "typescript" end)
-  eq(vim.api.nvim_buf_get_lines(ts, 0, 1, false), { "export interface Login {" })
+  -- shown in the response buffer itself; T keeps the name, Y copies the view
+  local wins = #vim.api.nvim_list_wins()
+  vim.api.nvim_buf_call(rbuf, function() vim.cmd("normal B") end)
+  eq(vim.bo[rbuf].filetype, "json")
+  copied = nil
+  vim.api.nvim_buf_call(rbuf, function() vim.cmd("normal T") end)
+  eq(vim.bo[rbuf].filetype, "typescript")
+  eq(copied, nil)
+  vim.api.nvim_buf_call(rbuf, function() vim.cmd("normal Y") end)
+  eq(copied[1], "export interface Login {")
+  eq(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false)[1], "export interface Login {")
+  eq(#vim.api.nvim_list_wins(), wins)
   eq(vim.uv.fs_stat(data .. "/cookies.txt").mode % 512, 384) -- 0600
 end)
 

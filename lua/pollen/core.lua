@@ -356,7 +356,7 @@ local function hl_headers(buf, lines, n)
     if k + 1 < #l then vim.api.nvim_buf_set_extmark(buf, ns, i - 1, k + 1, { end_col = #l, hl_group = hl[2] }) end
   end
 end
-local views = { B = "body", H = "headers", A = "all", V = "verbose", S = "stats", O = "script output" }
+local views = { B = "body", H = "headers", A = "all", V = "verbose", S = "stats", O = "script output", T = "types" }
 local ui_buf
 
 local function split_response(out)
@@ -380,6 +380,11 @@ local function pretty_json(text, obj)
     if res.code == 0 then return (res.stdout:gsub("\n$", "")) end
   end
   return vim.json.encode(obj, { indent = "  " })
+end
+
+-- TypeScript interfaces of the shown JSON (after the jq filter): ok, lines
+local function types_of(e, name)
+  return pcall(require("pollen.typescript").generate, e.filtered or e.body, name or e.type_name or "Root")
 end
 
 local function render()
@@ -418,6 +423,9 @@ local function render()
     elseif S.view == "verbose" then lines, ft = vim.split(e.verbose, "\r?\n"), "text"
     elseif S.view == "script output" then
       lines, ft = e.script_output and #e.script_output > 0 and e.script_output or { "(no script output)" }, "text"
+    elseif S.view == "types" then
+      local ok, ts = types_of(e)
+      if ok then lines, ft = ts, "typescript" else lines = { "(not a JSON response)" }; ft = "text" end
     else
       local s = e.stats
       lines = { "status:        " .. e.status, ("total:         %d ms"):format(e.ms) }
@@ -448,7 +456,7 @@ local function render()
       vim.wo[win].foldlevel = #lines > config.get().fold_above and 2 or 99
     end
     local tabs = {}
-    for _, k in ipairs({ "B", "H", "A", "V", "S", "O" }) do
+    for _, k in ipairs({ "B", "H", "A", "V", "S", "O", "T" }) do
       local active = S.view == views[k]
       table.insert(tabs, (active and "%#TabLineSel#" or "%#TabLine#") .. " " .. views[k] .. " (" .. k .. ") ")
     end
@@ -503,7 +511,7 @@ local function open_ui()
         render()
       end)
     end, "Toggle jq filter")
-    map("T", function() M.types() end, "Export as TypeScript interfaces")
+    map("Y", "<cmd>%y +<cr>", "Copy the whole view to the clipboard")
     map("<CR>", function()
       local e = S.history[S.idx]
       if not e or not vim.api.nvim_buf_is_valid(e.buf) then return end
@@ -512,7 +520,7 @@ local function open_ui()
       vim.api.nvim_win_set_cursor(0, { e.line, 0 })
     end, "Jump to request")
     map("?", function()
-      vim.notify("B body · H headers · A all · V verbose · S stats · O script output · F jq filter · T TypeScript interfaces\nza toggle fold · zR open all · zM close all\n[ ] history · X clear · <CR> jump to request · <C-c> cancel · q close")
+      vim.notify("B body · H headers · A all · V verbose · S stats · O script output · T TypeScript types\nY copy the view to the clipboard · yip copy one block (one interface in T) · F jq filter\nza toggle fold · zR open all · zM close all\n[ ] history · X clear · <CR> jump to request · <C-c> cancel · q close")
     end, "Help")
   end
   if vim.fn.bufwinid(ui_buf) == -1 then
@@ -770,22 +778,16 @@ function M.renew(key)
   send({ pick }, buf)
 end
 
--- open the shown JSON body as TypeScript interfaces in a scratch buffer (`:w file.ts` saves it)
--- and copy them to the clipboard
+-- show the types view, with `name` as the root interface, and copy it to the clipboard
 function M.types(name)
   local e = S.history[S.idx]
   if not e or e.pending or e.error then return vim.notify("No response to export", vim.log.levels.WARN) end
-  if not name then
-    return vim.ui.input({ prompt = "Root interface name: ", default = "Root" }, function(n)
-      if n and n ~= "" then M.types(n) end
-    end)
-  end
-  local ok, lines = pcall(require("pollen.typescript").generate, e.filtered or e.body, name)
+  local ok, lines = types_of(e, name)
   if not ok then return vim.notify("pollen: the response is not valid JSON", vim.log.levels.WARN) end
-  vim.cmd("belowright new")
-  vim.bo.buftype, vim.bo.bufhidden = "nofile", "wipe"
-  vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
-  vim.bo.filetype = "typescript"
+  e.type_name = name or e.type_name
+  S.view = "types"
+  open_ui()
+  render()
   vim.fn.setreg("+", lines, "l")
 end
 
