@@ -73,6 +73,7 @@ vim.keymap.set("n", "<leader>ku", p("auth"), { desc = "Manage auth" })
 | `:Pollen all` | send every request in the file, in order; it stops at the first failure |
 | `:Pollen replay` | send the last thing again |
 | `:Pollen env [name]` | pick (or set) the active environment |
+| `:Pollen types [name]` | export the shown JSON response as TypeScript interfaces; `name` is the root one (asked if omitted) |
 | `:Pollen scratch` | open a scratch `.http` buffer |
 | `:Pollen auth` | OAuth2 config and token manager, plus script globals |
 | `:Pollen clear` | forget script globals |
@@ -80,8 +81,13 @@ vim.keymap.set("n", "<leader>ku", p("auth"), { desc = "Manage auth" })
 ## The response window
 
 `B` body · `H` headers · `A` all · `V` verbose curl output · `S` timing stats · `O` script output ·
-`F` jq filter · `[` `]` history · `X` clear history · `<CR>` jump to the request · `<C-c>` cancel ·
+`F` jq filter · `T` TypeScript interfaces · `[` `]` history · `X` clear history · `<CR>` jump to the request · `<C-c>` cancel ·
 `q` close · `?` help. JSON opens folded to its top-level keys.
+
+`T` asks for the root name and copies the interfaces to the clipboard. They also open in a scratch buffer:
+`:w src/gif.ts` saves them.
+With a jq filter active, the filtered JSON is exported. Types are inferred from this one response:
+a key is optional only if some objects of the same array lack it.
 
 ## File format
 

@@ -503,6 +503,7 @@ local function open_ui()
         render()
       end)
     end, "Toggle jq filter")
+    map("T", function() M.types() end, "Export as TypeScript interfaces")
     map("<CR>", function()
       local e = S.history[S.idx]
       if not e or not vim.api.nvim_buf_is_valid(e.buf) then return end
@@ -511,7 +512,7 @@ local function open_ui()
       vim.api.nvim_win_set_cursor(0, { e.line, 0 })
     end, "Jump to request")
     map("?", function()
-      vim.notify("B body · H headers · A all · V verbose · S stats · O script output · F jq filter\nza toggle fold · zR open all · zM close all\n[ ] history · X clear · <CR> jump to request · <C-c> cancel · q close")
+      vim.notify("B body · H headers · A all · V verbose · S stats · O script output · F jq filter · T TypeScript interfaces\nza toggle fold · zR open all · zM close all\n[ ] history · X clear · <CR> jump to request · <C-c> cancel · q close")
     end, "Help")
   end
   if vim.fn.bufwinid(ui_buf) == -1 then
@@ -767,6 +768,25 @@ function M.renew(key)
   end
   if not pick then return vim.notify("pollen: request for " .. key .. " not found in " .. o.file, vim.log.levels.WARN) end
   send({ pick }, buf)
+end
+
+-- open the shown JSON body as TypeScript interfaces in a scratch buffer (`:w file.ts` saves it)
+-- and copy them to the clipboard
+function M.types(name)
+  local e = S.history[S.idx]
+  if not e or e.pending or e.error then return vim.notify("No response to export", vim.log.levels.WARN) end
+  if not name then
+    return vim.ui.input({ prompt = "Root interface name: ", default = "Root" }, function(n)
+      if n and n ~= "" then M.types(n) end
+    end)
+  end
+  local ok, lines = pcall(require("pollen.typescript").generate, e.filtered or e.body, name)
+  if not ok then return vim.notify("pollen: the response is not valid JSON", vim.log.levels.WARN) end
+  vim.cmd("belowright new")
+  vim.bo.buftype, vim.bo.bufhidden = "nofile", "wipe"
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+  vim.bo.filetype = "typescript"
+  vim.fn.setreg("+", lines, "l")
 end
 
 function M.scratchpad()

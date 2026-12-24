@@ -38,7 +38,7 @@ merged shallowly (a table you pass replaces the whole option): >lua
 <
 No global keymaps are set. From Lua: `require("pollen").run()` works in normal
 and visual mode, `run_all()`, `replay()`, `set_env(name?)`, `scratchpad()`,
-`auth()`, `clear_globals()`.
+`types(name?)`, `auth()`, `clear_globals()`.
 
 ==============================================================================
 3. COMMANDS                                                 *pollen-commands*
@@ -48,6 +48,9 @@ and visual mode, `run_all()`, `replay()`, `set_env(name?)`, `scratchpad()`,
 :Pollen all             Send every request in the file; stops at a failure.
 :Pollen replay          Send the last thing again.
 :Pollen env [name]      Pick (or set) the environment.
+:Pollen types [name]    Export the shown JSON response (after the jq filter) as
+                        TypeScript interfaces to the clipboard and a scratch
+                        buffer; `name` is the root interface, asked if omitted.
 :Pollen scratch         Open a scratch .http buffer.
 :Pollen auth            OAuth2 manager and script globals.
 :Pollen clear           Forget script globals.
@@ -56,7 +59,7 @@ and visual mode, `run_all()`, `replay()`, `set_env(name?)`, `scratchpad()`,
 4. RESPONSE WINDOW                                          *pollen-response*
 
   B body   H headers   A all   V verbose   S stats   O script output
-  F jq filter   [ ] history   X clear history   <CR> jump to request
+  F jq filter   T TypeScript interfaces   [ ] history   X clear history   <CR> jump to request
   <C-c> cancel   q close   ? help
 
 ==============================================================================

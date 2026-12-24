@@ -6,6 +6,7 @@ local subs = {
   all = function() require("pollen").run_all() end,
   replay = function() require("pollen").replay() end,
   env = function(o) require("pollen").set_env(o.fargs[2]) end,
+  types = function(o) require("pollen").types(o.fargs[2]) end,
   scratch = function() require("pollen").scratchpad() end,
   auth = function() require("pollen").auth() end,
   clear = function() require("pollen").clear_globals() end,

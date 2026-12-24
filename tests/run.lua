@@ -120,6 +120,25 @@ test("auth.refs", function()
   eq(require("pollen.auth").refs('{{$auth.token("a")}} x {{ $auth.idToken(\'b\') }} {{$auth.token("a")}}'), { "a", "b" })
 end)
 
+test("typescript: merged arrays, optional keys, shared shapes, custom root", function()
+  local gen = require("pollen.typescript").generate
+  local body = '{"data":[{"id":"1","user":{"name":"a"},"480w_still":{"url":"x"}},{"id":2,"alt":null,"480w_still":{"url":"y"}}],'
+    .. '"tags":[],"meta":{},"preview":{"url":"z"},"mixed":[1,"a"]}'
+  eq(gen(body, "giphy response"), {
+    "export interface GiphyResponse {", "  data: DataItem[];", "  tags: unknown[];",
+    "  meta: Record<string, unknown>;", "  preview: _480wStill;", "  mixed: (string | number)[];", "}", "",
+    "export interface DataItem {", "  id: string | number;", "  user?: User;", '  "480w_still": _480wStill;',
+    "  alt?: null;", "}", "", "export interface User {", "  name: string;", "}", "",
+    "export interface _480wStill {", "  url: string;", "}",
+  })
+  eq(gen('[{"gifs":{"id":1}}]', "Gifs"), {
+    "export type Gifs = Gif[];", "", "export interface Gif {", "  gifs: Gifs2;", "}", "",
+    "export interface Gifs2 {", "  id: number;", "}",
+  })
+  eq(gen("[]", "Root"), { "export type Root = unknown[];" })
+  assert(not pcall(gen, "<html>", "Root"))
+end)
+
 -- end to end: a throwaway server on localhost, a real curl
 local function serve(handler)
   local srv = vim.uv.new_tcp()
@@ -179,6 +198,14 @@ test("send: end to end through curl (headers via -K, body via stdin, named respo
   eq(hs[1]:find("%S", hs[1]:find(":") + 1), hs[2]:find("%S", hs[2]:find(":") + 1))
   local wb = vim.wo[vim.fn.bufwinid(rbuf)].winbar
   assert(wb:find("%#DiagnosticOk# 200 OK ", 1, true), wb)
+  local copied -- fake provider: never touch the real clipboard
+  local function copy(l) copied = l end
+  local function paste() return { copied or {}, "V" } end
+  vim.g.clipboard = { name = "test", copy = { ["+"] = copy, ["*"] = copy }, paste = { ["+"] = paste, ["*"] = paste } }
+  vim.api.nvim_buf_call(rbuf, function() pollen.types("Login") end)
+  eq(copied[1], "export interface Login {")
+  local ts = vim.iter(vim.api.nvim_list_bufs()):find(function(b) return vim.bo[b].filetype == "typescript" end)
+  eq(vim.api.nvim_buf_get_lines(ts, 0, 1, false), { "export interface Login {" })
   eq(vim.uv.fs_stat(data .. "/cookies.txt").mode % 512, 384) -- 0600
 end)
 
