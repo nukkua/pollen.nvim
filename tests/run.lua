@@ -139,6 +139,31 @@ test("typescript: merged arrays, optional keys, shared shapes, custom root", fun
   assert(not pcall(gen, "<html>", "Root"))
 end)
 
+test("json.format: same layout as an indented encode, order and numbers kept, folds inner first", function()
+  local format = require("pollen.json").format
+  local lines, folds = format('{"z":[1,{"a":"q\\\\"}],\n "b" : {}, "c":[ ],"d":"x\\",{[:","big":12345678901234567890,"u":"\\u00e9\\/\\n"}')
+  eq(lines, { "{", '  "z": [', "    1,", "    {", '      "a": "q\\\\"', "    }", "  ],", '  "b": {},', '  "c": [],',
+    '  "d": "x\\",{[:",', '  "big": 12345678901234567890,', '  "u": "é/\\n"', "}" })
+  eq(folds, { { 4, 6 }, { 2, 7 }, { 1, 13 } })
+  eq((format("[[]]")), { "[", "  []", "]" })
+  eq((format('["a\nb"]')), { "[", '  "a\\nb"', "]" }) -- the decoder lets raw newlines through, buffer lines can't
+end)
+
+test("split_lines", function()
+  local split = require("pollen.util").split_lines
+  eq(split("a\r\nb\n\nc\n"), { "a", "b", "", "c", "" })
+  eq(split(""), { "" })
+end)
+
+test("parse_doc: names; parse_block: special lines inside a body", function()
+  eq(t.parse_doc({ "###  a b ", "###", "" }).blocks[2].name, "a b")
+  eq(t.parse_doc({ "###", "" }).blocks[2].name, nil)
+  local l = { "POST /x", "", "a", "# comment", "  // comment", "@v=1", "  b", "/c", "< ./f", ">> out", "" }
+  local r = t.parse_block(l, { s = 1, e = #l })
+  eq(r.body, { "a", "  b", "/c", "< ./f" })
+  eq(r.out, "out")
+end)
+
 -- end to end: a throwaway server on localhost, a real curl
 local function serve(handler)
   local srv = vim.uv.new_tcp()
@@ -217,6 +242,43 @@ test("send: end to end through curl (headers via -K, body via stdin, named respo
   eq(vim.api.nvim_buf_get_lines(rbuf, 0, -1, false)[1], "export interface Login {")
   eq(#vim.api.nvim_list_wins(), wins)
   eq(vim.uv.fs_stat(data .. "/cookies.txt").mode % 512, 384) -- 0600
+end)
+
+test("response view: folds and cursor survive switching between views", function()
+  local S = pollen._state
+  S.history, S.idx = { { method = "GET", url = "u", buf = 1, line = 1, body = '{"a":{"b":[1]},"c":2}', ms = 1, verbose = "v", stats = {},
+    status = "HTTP/1.1 200 OK", headers = { { "Content-Type", "application/json" } } } }, 1
+  pollen.types()
+  local buf = vim.fn.bufnr("pollen://response")
+  local win = vim.fn.bufwinid(buf)
+  local function press(k) vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. k) end) end
+  local function state()
+    return vim.api.nvim_win_call(win, function() return { vim.fn.foldclosed(".") , vim.fn.line("$"), vim.fn.line(".") } end)
+  end
+  local function closed(l) return vim.api.nvim_win_call(win, function() return { vim.fn.foldclosed(l), vim.fn.foldclosedend(l) } end) end
+  press("B")
+  eq(closed(1), { -1, -1 })
+  eq(closed(3), { 2, 6 })
+  eq(state(), { -1, 8, 1 })
+  press("A")
+  eq(closed(4), { -1, -1 })
+  eq(closed(6), { 5, 9 })
+  eq(state(), { -1, 11, 1 })
+  press("B")
+  eq(closed(3), { 2, 6 })
+  eq(vim.api.nvim_buf_get_lines(buf, 0, 2, false), { "{", '  "a": {' })
+  press("H")
+  eq(vim.api.nvim_buf_line_count(buf), 2)
+  press("A")
+  eq(closed(6), { 5, 9 })
+  -- the window is closed and opened again
+  vim.api.nvim_win_close(win, true)
+  pollen.types()
+  win = vim.fn.bufwinid(buf)
+  press("B")
+  eq(closed(3), { 2, 6 })
+  vim.api.nvim_win_close(win, true)
+  S.history, S.idx = {}, 0
 end)
 
 print(("%d tests, %d failed"):format(n, fails))

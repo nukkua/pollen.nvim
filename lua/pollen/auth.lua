@@ -394,8 +394,9 @@ function M.ensure(ids, dir, env, cb)
 end
 
 -- value for {{$auth.token("id")}} / {{$auth.idToken("id")}}
-function M.value(dir, env, kind, id)
-  local cfg = M.configs(dir, env)[id]
+-- (cfgs: from M.configs)
+function M.value(cfgs, kind, id)
+  local cfg = cfgs[id]
   local d = cfg and cfg.auth_data
   if not d then return nil end
   if kind == "idToken" or cfg["Use ID Token"] then return d.id_token end

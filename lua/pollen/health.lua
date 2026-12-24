@@ -22,7 +22,7 @@ function M.check()
 
   h.start("pollen: optional tools")
   for tool, why in pairs({
-    jq = "pretty-printing that keeps key order, and the F filter",
+    jq = "the F filter and `# @jq`",
     node = "JavaScript pre/post-request scripts",
     openssl = "JWT client assertions in auth configs",
   }) do

@@ -1,4 +1,4 @@
--- pollen.util — randomness and curl secrets
+-- pollen.util — randomness, curl secrets and line splitting
 local uv = vim.uv
 local M = {}
 
@@ -22,6 +22,19 @@ function M.uuid()
   local b = { assert(uv.random(16)):byte(1, 16) }
   b[7], b[9] = b[7] % 16 + 64, b[9] % 64 + 128 -- version 4, variant 10xx
   return ("%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x"):format(unpack(b))
+end
+
+-- split on \n or \r\n; much faster than vim.split with a pattern
+function M.split_lines(s)
+  if s:find("\r\n", 1, true) then s = s:gsub("\r\n", "\n") end
+  local out, n, i = {}, 0, 1
+  while true do
+    local j = s:find("\n", i, true)
+    n = n + 1
+    out[n] = s:sub(i, (j or 0) - 1)
+    if not j then return out end
+    i = j + 1
+  end
 end
 
 -- integer in 0..max (max < 2^24)

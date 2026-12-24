@@ -19,10 +19,7 @@ function M.generate(text, root)
   local value = vim.json.decode(text)
   root = pascal(root)
   -- decoding loses the key order: follow the first appearance of each key in the text
-  local order, n = {}, 0
-  for k in text:gmatch('"([^"\\]*)"%s*:') do
-    if not order[k] then n = n + 1; order[k] = n end
-  end
+  local order = require("pollen.json").key_order(text)
   local decls, by_shape, taken = {}, {}, { [root] = true, Record = true }
   local type_of
 

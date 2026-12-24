@@ -29,17 +29,26 @@ function M.parse_doc(lines)
   local doc = { vars = {}, blocks = {} }
   local cur = { s = 1 }
   for i, l in ipairs(lines) do
-    local k, v = l:match("^@([%w_.-]+)%s*=%s*(.-)%s*$")
-    if k then doc.vars[k] = v end
-    if l:match("^###") then
+    local c = l:byte() -- patterns are slow, most lines start with neither @ nor #
+    if c == 64 then
+      local k, v = l:match("^@([%w_.-]+)%s*=%s*(.-)%s*$")
+      if k then doc.vars[k] = v end
+    elseif c == 35 and l:match("^###") then
       cur.e = i - 1
       table.insert(doc.blocks, cur)
-      cur = { s = i + 1, name = vim.trim(l:sub(4)) ~= "" and vim.trim(l:sub(4)) or nil }
+      cur = { s = i + 1, name = l:match("^###%s*(.*%S)") }
     end
   end
   cur.e = #lines
   table.insert(doc.blocks, cur)
   return doc
+end
+
+-- can `l` be more than body text: a comment, a script, an include, `>> file` or a document var?
+local function is_special(l)
+  local i, c = 1, l:byte()
+  while c == 32 or (c and c >= 9 and c <= 13) do i = i + 1; c = l:byte(i) end
+  return c == 35 or c == 47 or c == 60 or c == 62 or c == 64 -- # / < > @
 end
 
 -- parse one block into a request (nil when it holds no request line)
@@ -49,6 +58,10 @@ function M.parse_block(lines, blk)
   local state, script = "start", nil
   for i = blk.s, blk.e do
     local l = lines[i]
+    if state == "body" and not script and not is_special(l) then
+      r.body[#r.body + 1] = l
+      goto continue
+    end
     local mk, mv = l:match("^%s*#%s*@([%w_-]+)%s*(.-)%s*$")
     local sdir, sfile = l:match("^%s*([<>])%s*([^<>%s{]%S*%.js)%s*$")
     if not sfile then sdir, sfile = l:match("^%s*([<>])%s*([^<>%s{]%S*%.lua)%s*$") end
@@ -103,6 +116,7 @@ function M.parse_block(lines, blk)
       if out then r.out, r.out_force = vim.trim(out), force == "!"
       else table.insert(r.body, l) end
     end
+    ::continue::
   end
   if script then script.code = table.concat(script.lines, "\n") end -- unterminated {%
   if not r.url and #r.pre == 0 then return nil end -- url-less block with `< {% %}` = script-only request
@@ -182,8 +196,11 @@ local function request_var(key)
     return header(x.headers, rest:match("^%[['\"](.-)['\"]%]$") or rest)
   elseif kind == "body" then
     if rest == "" or rest == "*" then return x.body end
-    local ok, obj = pcall(vim.json.decode, x.body or "")
-    return ok and json_path(obj, rest) or nil
+    if x.json == nil then -- decode once, not per reference
+      local ok, obj = pcall(vim.json.decode, x.body or "")
+      x.json = ok and obj
+    end
+    return x.json and json_path(x.json, rest) or nil
   end
 end
 
@@ -194,13 +211,16 @@ end
 
 local function expander(doc_vars, dir, req_vars)
   req_vars = req_vars or {}
-  local env -- loaded lazily, env files may not exist
+  local env, auths -- loaded lazily, env files may not exist
   local function expand(s, depth)
-    if depth > 10 then return s end
+    if depth > 10 or not s:find("{{", 1, true) then return s end
     return (s:gsub("{{%s*(.-)%s*}}", function(k)
       if magic[k] then return magic[k]() end
       local kind, id = k:match("^%$auth%.(%a+)%(%s*[\"']([^\"']+)[\"']%s*%)$")
-      if kind then return Auth.value(dir, S.env, kind, id) end
+      if kind then
+        auths = auths or Auth.configs(dir, S.env)
+        return Auth.value(auths, kind, id)
+      end
       local v = str(req_vars[k]) or doc_vars[k] or S.runtime[k] or str(Script.globals[k]) or request_var(k) or vim.env[k]
       if not v then
         env = env or env_vars(dir)
@@ -263,9 +283,10 @@ local function build(r, doc_vars, dir, req_vars)
   end
   req.url = url:gsub(" ", "%%20"):gsub('"', "%%22")
   local ct = (header(req.headers, "Content-Type") or ""):lower()
+  local urlencoded, multipart = ct:match("x%-www%-form%-urlencoded"), ct:match("multipart")
   local parts = {}
   for _, l in ipairs(r.body) do
-    local inc = l:match("^<%s*(.+)$")
+    local inc = l:byte() == 60 and l:match("^<%s*(.+)$")
     if inc then
       local p = vim.fs.normalize(x(vim.trim(inc)))
       if not p:match("^/") then p = dir .. "/" .. p end
@@ -274,13 +295,13 @@ local function build(r, doc_vars, dir, req_vars)
       local data = f:read("*a")
       f:close()
       -- included text gets variables too; binary (multipart uploads) is sent as-is
-      table.insert(parts, ct:match("multipart") and data or x(data))
+      table.insert(parts, multipart and data or x(data))
     else
-      table.insert(parts, ct:match("x%-www%-form%-urlencoded") and vim.trim(x(l)) or x(l))
+      parts[#parts + 1] = urlencoded and vim.trim(x(l)) or x(l)
     end
   end
   if #parts > 0 then
-    local sep = ct:match("x%-www%-form%-urlencoded") and "" or ct:match("multipart") and "\r\n" or "\n"
+    local sep = urlencoded and "" or multipart and "\r\n" or "\n"
     req.body = table.concat(parts, sep)
   end
   if r.out then
@@ -292,39 +313,30 @@ end
 
 ---------------------------------------------------------------- response UI
 
-local fold_levels = {}  -- per line, for the JSON foldexpr
-
--- one fold per JSON object/array, starting on its opening line (`"data": {`)
-local function json_folds(lines)
-  local out, depth = {}, 0
-  for i, l in ipairs(lines) do
-    if l:match("^%s*[}%]]") then
-      out[i], depth = "<" .. depth, depth - 1
-    elseif l:match("[{%[]%s*$") then
-      depth = depth + 1
-      out[i] = ">" .. depth
-    else
-      out[i] = depth
-    end
-  end
-  return out
-end
-
-function M.foldexpr(lnum) return fold_levels[lnum] or "=" end
-
 -- `"data": { … }  58 lines`, the first line keeps its syntax/treesitter colors
 function M.foldtext()
   local lnum = vim.v.foldstart
   local first = vim.fn.getline(lnum)
   local close = first:match("{%s*$") and "}" or first:match("%[%s*$") and "]" or ""
   local n = vim.v.foldend - vim.v.foldstart + 1
-  local ts = vim.treesitter.highlighter.active[vim.api.nvim_get_current_buf()]
+  local buf = vim.api.nvim_get_current_buf()
+  local ts = vim.treesitter.highlighter.active[buf]
+  local caps = {} -- column -> its last capture; one query per line, get_captures_at_pos runs one per column
+  if ts then
+    ts.tree:for_each_tree(function(tree, ltree)
+      local query = vim.treesitter.query.get(ltree:lang(), "highlights")
+      if not query then return end
+      for id, node in query:iter_captures(tree:root(), buf, lnum - 1, lnum) do
+        local r1, c1, r2, c2 = node:range()
+        for col = r1 < lnum - 1 and 1 or c1 + 1, r2 > lnum - 1 and #first or c2 do caps[col] = query.captures[id] end
+      end
+    end)
+  end
   local chunks = {}
   for col = 1, #first do
     local hl
     if ts then
-      local caps = vim.treesitter.get_captures_at_pos(0, lnum - 1, col - 1)
-      hl = caps[#caps] and "@" .. caps[#caps].capture
+      hl = caps[col] and "@" .. caps[col]
     else
       hl = vim.fn.synIDattr(vim.fn.synID(lnum, col, 1), "name")
     end
@@ -358,6 +370,33 @@ local function hl_headers(buf, lines, n)
 end
 local views = { B = "body", H = "headers", A = "all", V = "verbose", S = "stats", O = "script output", T = "types" }
 local ui_buf
+local shown = {} -- what ui_buf holds: `body` lines below `nhead` header lines, folded in `win`
+
+-- put `head` + `body` in the buffer. Rewriting and refolding a big body is the slow part, so when
+-- it is already there only the lines above it change.
+local function write(buf, win, head, body, folds)
+  local view = win ~= -1 and vim.api.nvim_win_call(win, vim.fn.winsaveview)
+  local fresh = shown.body ~= body or shown.win ~= win
+  vim.bo[buf].modifiable = true
+  if fresh then
+    if win ~= -1 then
+      vim.wo[win].foldmethod = "manual"
+      vim.api.nvim_win_call(win, function() vim.cmd("normal! zE") end)
+    end
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, body)
+    if folds and win ~= -1 then
+      -- one :fold per object/array, inner ones first (the other way round is quadratic);
+      -- a foldexpr calls back into Lua for every line, several times per render
+      local cmds = {}
+      for i, f in ipairs(folds) do cmds[i] = f[1] .. "," .. f[2] .. "fold" end
+      vim.api.nvim_win_call(win, function() vim.api.nvim_exec2(table.concat(cmds, "\n"), {}) end)
+    end
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, fresh and 0 or shown.nhead, false, head)
+  vim.bo[buf].modifiable = false
+  shown = { body = body, win = win, nhead = #head }
+  if view then vim.api.nvim_win_call(win, function() vim.fn.winrestview(view) end) end
+end
 
 local function split_response(out)
   local head, body = out:match("^(.-)\r?\n\r?\n(.*)$")
@@ -373,25 +412,23 @@ local function split_response(out)
   return lines[1], hs, body
 end
 
--- jq keeps the server's key order; vim.json.encode would sort them randomly
-local function pretty_json(text, obj)
-  if vim.fn.executable("jq") == 1 then
-    local res = vim.system({ "jq", "--indent", "2", "." }, { text = true, stdin = text }):wait()
-    if res.code == 0 then return (res.stdout:gsub("\n$", "")) end
-  end
-  return vim.json.encode(obj, { indent = "  " })
-end
-
 -- TypeScript interfaces of the shown JSON (after the jq filter): ok, lines
 local function types_of(e, name)
-  return pcall(require("pollen.typescript").generate, e.filtered or e.body, name or e.type_name or "Root")
+  local src = e.filtered or e.body
+  name = name or e.type_name or "Root"
+  local c = e.types
+  if not c or c.src ~= src or c.name ~= name then
+    c = { src = src, name = name, res = { pcall(require("pollen.typescript").generate, src, name) } }
+    e.types = c
+  end
+  return unpack(c.res)
 end
 
 local function render()
   local buf = ui_buf
   if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
   local e = S.history[S.idx]
-  local lines, ft, nh = {}, "text", 0
+  local head, lines, folds, ft, nh = {}, {}, nil, "text", 0
   if not e then
     lines = { "No responses" }
   elseif e.pending then
@@ -403,24 +440,28 @@ local function render()
     local body = e.filtered or e.body
     if e.filtered then ct = "json" end
     if ct:match("json") or body:match("^%s*[%[{]") then
-      -- decode + pretty-print once per body, not on every view switch
-      if e.pretty_src ~= body then
-        local ok, obj = pcall(vim.json.decode, body)
-        e.pretty_src, e.pretty = body, ok and type(obj) == "table" and pretty_json(body, obj) or false
-      end
-      if e.pretty then body, ft = e.pretty, "json" end
+      ft = "json"
     elseif ct:match("html") then ft = "html"
     elseif ct:match("xml") then ft = "xml" end
+    -- pretty-print and split once per body, not on every view switch
+    if e.lines_src ~= body then
+      e.lines_src, e.lines, e.folds = body, nil, nil
+      if ft == "json" then
+        local ok, obj = pcall(vim.json.decode, body)
+        if ok and type(obj) == "table" then e.lines, e.folds = require("pollen.json").format(body) end
+      end
+      e.lines = e.lines or util.split_lines(body)
+    end
+    if ft == "json" and not e.folds then ft = "text" end -- not JSON after all
     local hl, w = { e.status }, 0
     for _, h in ipairs(e.headers) do w = math.max(w, #h[1]) end
     for _, h in ipairs(e.headers) do table.insert(hl, h[1] .. ":" .. (" "):rep(w - #h[1] + 1) .. h[2]) end
-    if S.view == "body" then lines = vim.split(body, "\r?\n")
+    if S.view == "body" then lines, folds = e.lines, e.folds
     elseif S.view == "headers" then lines, ft, nh = hl, "http", #hl
     elseif S.view == "all" then
-      lines, nh = hl, #hl -- keeps the body filetype so the body stays colored
-      table.insert(lines, "")
-      vim.list_extend(lines, vim.split(body, "\r?\n"))
-    elseif S.view == "verbose" then lines, ft = vim.split(e.verbose, "\r?\n"), "text"
+      head, lines, folds, nh = hl, e.lines, e.folds, #hl -- keeps the body filetype so the body stays colored
+      table.insert(head, "")
+    elseif S.view == "verbose" then lines, ft = util.split_lines(e.verbose), "text"
     elseif S.view == "script output" then
       lines, ft = e.script_output and #e.script_output > 0 and e.script_output or { "(no script output)" }, "text"
     elseif S.view == "types" then
@@ -437,23 +478,23 @@ local function render()
       nh = #lines
     end
   end
-  vim.bo[buf].modifiable = true
-  vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-  vim.bo[buf].modifiable, vim.bo[buf].filetype = false, ft
-  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-  hl_headers(buf, lines, nh)
   local win = vim.fn.bufwinid(buf)
+  vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+  write(buf, win, head, lines, folds)
+  if vim.bo[buf].filetype ~= ft then vim.bo[buf].filetype = ft end
+  hl_headers(buf, #head > 0 and head or lines, nh)
   if win ~= -1 then
     vim.wo[win].foldenable = true
     if ft == "json" then
-      -- JSON: open on the top-level keys, everything nested folded
-      fold_levels = json_folds(lines)
-      vim.wo[win].foldmethod, vim.wo[win].foldexpr = "expr", "v:lua.require'pollen'.foldexpr(v:lnum)"
-      vim.wo[win].foldtext, vim.wo[win].foldlevel = "v:lua.require'pollen'.foldtext()", 1
+      -- JSON: open on the top-level keys, everything nested folded. New folds are closed one by one,
+      -- only a changed foldlevel resets that
+      vim.wo[win].foldmethod, vim.wo[win].foldtext = "manual", "v:lua.require'pollen'.foldtext()"
+      vim.wo[win].foldlevel = 0
+      vim.wo[win].foldlevel = 1
     else
       -- anything else: fold by indent, only big responses start folded
       vim.wo[win].foldmethod, vim.wo[win].foldtext = "indent", ""
-      vim.wo[win].foldlevel = #lines > config.get().fold_above and 2 or 99
+      vim.wo[win].foldlevel = #head + #lines > config.get().fold_above and 2 or 99
     end
     local tabs = {}
     for _, k in ipairs({ "B", "H", "A", "V", "S", "O", "T" }) do
@@ -485,7 +526,7 @@ end
 
 local function open_ui()
   if not ui_buf or not vim.api.nvim_buf_is_valid(ui_buf) then
-    ui_buf = vim.api.nvim_create_buf(false, true)
+    ui_buf, shown = vim.api.nvim_create_buf(false, true), {}
     vim.api.nvim_buf_set_name(ui_buf, "pollen://response")
     vim.bo[ui_buf].bufhidden = "hide"
     vim.bo[ui_buf].shiftwidth = 2 -- indent folds step by the JSON indent
@@ -606,7 +647,8 @@ end
 -- rest of finish(), after post-request scripts ran
 function after(req, e, done)
   if req.meta.jq then M.jq(e, req.meta.jq) end
-  local ok, obj = pcall(vim.json.decode, e.body)
+  local ok, obj = false, nil
+  if #req.meta.json_key > 0 then ok, obj = pcall(vim.json.decode, e.body) end
   for _, k in ipairs(req.meta.json_key) do
     S.runtime[k.var] = ok and json_path(obj, k.path) or S.runtime[k.var]
   end

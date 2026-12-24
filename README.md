@@ -25,7 +25,7 @@ Put the cursor in a request and press `<CR>` (or run `:Pollen send`).
 
 - Neovim 0.12+
 - `curl` 7.70+
-- optional: `jq` (pretty-printing that keeps key order, the `F` filter), `node` (JavaScript scripts),
+- optional: `jq` (the `F` filter and `# @jq`), `node` (JavaScript scripts),
   `openssl` (JWT client assertions)
 
 ## Install
