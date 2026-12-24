@@ -1,4 +1,5 @@
 -- pollen.typescript — infer TypeScript interfaces from a JSON body
+-- src/lib.rs does the same, faster: change both
 local M = {}
 
 local function pascal(s)
@@ -16,6 +17,8 @@ end
 -- array are merged (a key missing in some is optional); identical shapes share one interface.
 -- Errors when `text` is not JSON.
 function M.generate(text, root)
+  local native = require("pollen.native")
+  if native.ready() then return native.generate(text, root) end
   local value = vim.json.decode(text)
   root = pascal(root)
   -- decoding loses the key order: follow the first appearance of each key in the text

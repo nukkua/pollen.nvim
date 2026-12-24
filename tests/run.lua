@@ -120,8 +120,7 @@ test("auth.refs", function()
   eq(require("pollen.auth").refs('{{$auth.token("a")}} x {{ $auth.idToken(\'b\') }} {{$auth.token("a")}}'), { "a", "b" })
 end)
 
-test("typescript: merged arrays, optional keys, shared shapes, custom root", function()
-  local gen = require("pollen.typescript").generate
+local function test_types(gen)
   local body = '{"data":[{"id":"1","user":{"name":"a"},"480w_still":{"url":"x"}},{"id":2,"alt":null,"480w_still":{"url":"y"}}],'
     .. '"tags":[],"meta":{},"preview":{"url":"z"},"mixed":[1,"a"]}'
   eq(gen(body, "giphy response"), {
@@ -136,8 +135,29 @@ test("typescript: merged arrays, optional keys, shared shapes, custom root", fun
     "export interface Gifs2 {", "  id: number;", "}",
   })
   eq(gen("[]", "Root"), { "export type Root = unknown[];" })
-  assert(not pcall(gen, "<html>", "Root"))
+  eq(gen('{"a":1,"a":"x","b\\u00e9\\n":[NaN]}', "Root"), { "export interface Root {", "  a: string;", '  "bé\\n": number[];', "}" })
+  for _, bad in ipairs({ "", "<html>", "[1,]", '{"a":1} x', '["\\ud800"]', '["a', ("["):rep(1e6) }) do
+    assert(not pcall(gen, bad, "Root"), bad:sub(1, 20))
+  end
+end
+
+local native = require("pollen.native")
+test("typescript in Lua: merged arrays, optional keys, shared shapes, custom root", function()
+  local ready = native.ready
+  native.ready = function() return false end
+  local ok, err = pcall(test_types, require("pollen.typescript").generate)
+  native.ready = ready
+  assert(ok, err)
 end)
+
+if vim.fn.executable("cargo") == 1 then
+  test("typescript in Rust: compiled in the background, same output", function()
+    assert(vim.wait(120000, native.ready, 50), "not compiled")
+    test_types(require("pollen.typescript").generate)
+  end)
+else
+  print("SKIP typescript in Rust: no cargo")
+end
 
 test("json.format: same layout as an indented encode, order and numbers kept, folds inner first", function()
   local format = require("pollen.json").format

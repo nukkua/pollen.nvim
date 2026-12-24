@@ -24,6 +24,7 @@ function M.check()
   for tool, why in pairs({
     jq = "the F filter and `# @jq`",
     node = "JavaScript pre/post-request scripts",
+    cargo = "faster TypeScript view (compiled on first use)",
     openssl = "JWT client assertions in auth configs",
   }) do
     if vim.fn.executable(tool) == 1 then h.ok(tool .. ": " .. why) else h.info(tool .. " not found: no " .. why) end

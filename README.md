@@ -26,7 +26,8 @@ Put the cursor in a request and press `<CR>` (or run `:Pollen send`).
 - Neovim 0.12+
 - `curl` 7.70+
 - optional: `jq` (the `F` filter and `# @jq`), `node` (JavaScript scripts),
-  `openssl` (JWT client assertions)
+  `openssl` (JWT client assertions), `cargo` (Rust: a faster `T` view on big
+  responses, compiled in the background on first use; Lua does it otherwise)
 
 ## Install
 

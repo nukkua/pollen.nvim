@@ -19,8 +19,9 @@ CONTENTS                                                    *pollen-contents*
 Pollen sends the requests in `.http` files with curl and shows the response
 in a split. Requests never block the editor. Requirements: Neovim 0.12+, curl
 7.70+. Optional: `jq`, `node` (JavaScript scripts), `openssl` (JWT
-assertions). Run `:checkhealth pollen`. See the README for the full file
-format; this page is a summary.
+assertions), `cargo` (Rust: a faster TypeScript view, compiled in the
+background on first use). Run `:checkhealth pollen`. See the README for the
+full file format; this page is a summary.
 
 ==============================================================================
 2. SETUP                                                       *pollen-setup*
