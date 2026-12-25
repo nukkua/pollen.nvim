@@ -255,6 +255,7 @@ test("send: end to end through curl (headers via -K, body via stdin, named respo
   eq(vim.bo[rbuf].filetype, "json")
   copied = nil
   vim.api.nvim_buf_call(rbuf, function() vim.cmd("normal T") end)
+  rbuf = vim.fn.bufnr("pollen://response/view") -- every view but body and all
   eq(vim.bo[rbuf].filetype, "typescript")
   eq(copied, nil)
   vim.api.nvim_buf_call(rbuf, function() vim.cmd("normal Y") end)
@@ -301,6 +302,18 @@ test("send: a request cancelled during `# @delay` is not sent", function()
   S.history, S.idx = {}, 0
 end)
 
+-- the buffer the response window shows: body/all and the other views have one each
+local function shown_buf()
+  for _, w in ipairs(vim.api.nvim_list_wins()) do
+    local b = vim.api.nvim_win_get_buf(w)
+    if vim.api.nvim_buf_get_name(b):find("^pollen://response") then return b, w end
+  end
+end
+-- in the window: nvim_buf_call would put the old buffer back after a view switch
+local function press(k)
+  vim.api.nvim_win_call(select(2, shown_buf()), function() vim.cmd("normal " .. vim.keycode(k)) end)
+end
+
 test("run_all: only the last or the failed response is formatted and shown", function()
   local srv, port = serve(function() return '{"n":1}' end)
   local url = "GET http://127.0.0.1:" .. port
@@ -311,7 +324,7 @@ test("run_all: only the last or the failed response is formatted and shown", fun
     vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
     pollen.run_all()
     assert(vim.wait(10000, function() return #S.history == 2 and not S.history[2].pending end), vim.inspect(S.history))
-    return vim.api.nvim_buf_get_lines(vim.fn.bufnr("pollen://response"), 0, -1, false)
+    return vim.api.nvim_buf_get_lines(shown_buf(), 0, -1, false)
   end
   eq(run({ url, "###", url }), { "{", '  "n": 1', "}" })
   eq({ S.history[1].lines, S.history[1].body }, { nil, '{"n":1}' })
@@ -350,9 +363,12 @@ test("response view: folds and cursor survive switching between views", function
   S.history, S.idx = { { method = "GET", url = "u", buf = 1, line = 1, body = '{"a":{"b":[1]},"c":2}', ms = 1, verbose = "v", stats = {},
     status = "HTTP/1.1 200 OK", headers = { { "Content-Type", "application/json" } } } }, 1
   pollen.types()
-  local buf = vim.fn.bufnr("pollen://response")
-  local win = vim.fn.bufwinid(buf)
-  local function press(k) vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. k) end) end
+  local win = vim.fn.bufwinid("pollen://response/view")
+  local buf = vim.fn.winbufnr(win)
+  local function press(k)
+    vim.api.nvim_win_call(win, function() vim.cmd("normal " .. k) end)
+    buf = vim.fn.winbufnr(win)
+  end
   local function state()
     return vim.api.nvim_win_call(win, function() return { vim.fn.foldclosed(".") , vim.fn.line("$"), vim.fn.line(".") } end)
   end
@@ -375,9 +391,22 @@ test("response view: folds and cursor survive switching between views", function
   -- the window is closed and opened again
   vim.api.nvim_win_close(win, true)
   pollen.types()
-  win = vim.fn.bufwinid(buf)
+  win = vim.fn.bufwinid("pollen://response/view")
   press("B")
   eq(closed(3), { 2, 6 })
+  -- the body keeps its buffer, text and cursor while another view is shown
+  local body, tick = buf, vim.api.nvim_buf_get_changedtick(buf)
+  vim.api.nvim_win_set_cursor(win, { 7, 0 })
+  local alt = vim.api.nvim_win_call(win, function() return vim.fn.bufnr("#") end)
+  vim.api.nvim_set_option_value("wrap", false, { scope = "local", win = win })
+  press("H")
+  assert(buf ~= body)
+  eq(vim.wo[win].wrap, false) -- window options are the user's, not the buffer's
+  press("B")
+  eq({ buf, vim.api.nvim_buf_line_count(buf), state()[3] }, { body, 8, 7 })
+  assert(vim.api.nvim_buf_get_changedtick(buf) - tick <= 1, "body rewritten") -- an empty header write
+  eq(closed(3), { 2, 6 })
+  eq(vim.api.nvim_win_call(win, function() return vim.fn.bufnr("#") end), alt)
   vim.api.nvim_win_close(win, true)
   S.history, S.idx = {}, 0
 end)
@@ -388,14 +417,18 @@ test("response view: old bodies are not kept in undo", function()
     status = "HTTP/1.1 200 OK", headers = { { "Content-Type", "application/json" } } } }, 1
   local function check()
     pollen.types()
-    local buf = vim.fn.bufnr("pollen://response")
-    for _, k in ipairs({ "B", "H", "B", "T" }) do vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. k) end) end
-    eq(vim.bo[buf].undolevels, -1)
-    eq(#vim.fn.undotree(buf).entries, 0)
-    return buf
+    local bufs = {}
+    for _, k in ipairs({ "B", "H", "B", "T" }) do
+      press(k)
+      local buf = shown_buf()
+      eq(vim.bo[buf].undolevels, -1)
+      eq(#vim.fn.undotree(buf).entries, 0)
+      bufs[buf] = true
+    end
+    return bufs
   end
-  vim.api.nvim_buf_delete(check(), { force = true })
-  check() -- the recreated buffer too
+  for buf in pairs(check()) do vim.api.nvim_buf_delete(buf, { force = true }) end
+  eq(vim.tbl_count(check()), 2) -- the recreated buffers too
   eq(vim.go.undolevels, global)
   local http = vim.api.nvim_create_buf(true, false)
   vim.bo[http].filetype = "http"
@@ -409,17 +442,15 @@ test("response view: the body is formatted only by the views that show it", func
     status = "HTTP/1.1 200 OK", headers = { { "Content-Type", "application/json" } } }
   S.history, S.idx = { e }, 1
   pollen.types()
-  local buf = vim.fn.bufnr("pollen://response")
-  local function press(k) vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. k) end) end
   for _, k in ipairs({ "H", "V", "S", "O", "T" }) do
     press(k)
     eq(e.lines, nil, k)
   end
   press("S")
-  eq(vim.bo[buf].filetype, "json")
+  eq(vim.bo[shown_buf()].filetype, "json")
   press("B")
-  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "{", '  "a": [', "    1", "  ]", "}" })
-  vim.api.nvim_win_close(vim.fn.bufwinid(buf), true)
+  eq(vim.api.nvim_buf_get_lines(shown_buf(), 0, -1, false), { "{", '  "a": [', "    1", "  ]", "}" })
+  vim.api.nvim_win_close(vim.fn.bufwinid((shown_buf())), true)
   S.history, S.idx = {}, 0
 end)
 
@@ -434,10 +465,9 @@ if vim.fn.executable("jq") == 1 then
     local input = vim.ui.input
     local function filter(f)
       vim.ui.input = function(_, cb) cb(f) end
-      vim.api.nvim_buf_call(buf, function() vim.cmd("normal F") end)
+      press("F")
       vim.ui.input = input
     end
-    local function press(k) vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. vim.keycode(k)) end) end
     local function idle() assert(vim.wait(5000, function() return not next(S.filters) end, 5), "jq still runs") end
     local endless = "def f: f; f"
 
@@ -471,8 +501,8 @@ if vim.fn.executable("jq") == 1 then
     press("X")
     idle()
     vim.wait(20)
-    eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "No responses" })
-    vim.api.nvim_win_close(vim.fn.bufwinid(buf), true)
+    eq(vim.api.nvim_buf_get_lines(shown_buf(), 0, -1, false), { "No responses" })
+    vim.api.nvim_win_close(vim.fn.bufwinid((shown_buf())), true)
   end)
 
   test("# @jq: done before the next request starts, <C-c> stops the queue, `>>` gets the raw body", function()

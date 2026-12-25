@@ -87,7 +87,7 @@ vim.g.clipboard = { name = "bench", copy = { ["+"] = function() end, ["*"] = fun
   paste = { ["+"] = function() return {} end, ["*"] = function() return {} end } }
 pollen.types()
 local buf = vim.fn.bufnr("pollen://response")
-vim.api.nvim_set_current_win(vim.fn.bufwinid(buf))
+vim.cmd("wincmd l") -- the response window, whichever buffer it shows
 local function key(k)
   vim.api.nvim_feedkeys(k, "mx", false)
   vim.fn.foldclosed(1) -- folds are lazy: count them too

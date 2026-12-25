@@ -370,14 +370,34 @@ local function hl_headers(buf, lines, n)
   end
 end
 local views = { B = "body", H = "headers", A = "all", V = "verbose", S = "stats", O = "script output", T = "types" }
-local ui_buf
-local shown = {} -- what ui_buf holds: `body` lines below `nhead` header lines, folded in `win`
+-- body and all share one buffer, the other views use a second one: a big body keeps its lines and folds
+local ui_buf, bufs = nil, {} -- the shown one; view group -> buffer
+local shown = {} -- buffer -> what it holds: `body` lines below `nhead` header lines, folded in `win`
+local new_buf
+
+-- make the buffer of `group` the shown one, in every window that shows the other
+local function swap(group)
+  if not bufs[group] or not vim.api.nvim_buf_is_valid(bufs[group]) then bufs[group] = new_buf(group) end
+  ui_buf = bufs[group]
+  for _, b in pairs(bufs) do
+    if b ~= ui_buf and vim.api.nvim_buf_is_valid(b) then
+      for _, w in ipairs(vim.fn.win_findbuf(b)) do
+        local opts = vim.fn.getwinvar(w, "&") -- a buffer brings its own window options: keep the user's
+        vim.api.nvim_win_call(w, function() vim.cmd("keepalt keepjumps buffer! " .. ui_buf) end)
+        for k, v in pairs(vim.fn.getwinvar(w, "&")) do
+          if v ~= opts[k] and not k:match("^fold") then vim.fn.setwinvar(w, "&" .. k, opts[k]) end
+        end
+      end
+    end
+  end
+end
 
 -- put `head` + `body` in the buffer. Rewriting and refolding a big body is the slow part, so when
 -- it is already there only the lines above it change.
 local function write(buf, win, head, body, folds)
   local view = win ~= -1 and vim.api.nvim_win_call(win, vim.fn.winsaveview)
-  local fresh = shown.body ~= body or shown.win ~= win
+  local old = shown[buf] or {}
+  local fresh = old.body ~= body or old.win ~= win
   vim.bo[buf].modifiable = true
   if fresh then
     if win ~= -1 then
@@ -393,9 +413,9 @@ local function write(buf, win, head, body, folds)
       vim.api.nvim_win_call(win, function() vim.api.nvim_exec2(table.concat(cmds, "\n"), {}) end)
     end
   end
-  vim.api.nvim_buf_set_lines(buf, 0, fresh and 0 or shown.nhead, false, head)
+  vim.api.nvim_buf_set_lines(buf, 0, fresh and 0 or old.nhead, false, head)
   vim.bo[buf].modifiable = false
-  shown = { body = body, win = win, nhead = #head }
+  shown[buf] = { body = body, win = win, nhead = #head }
   if view then vim.api.nvim_win_call(win, function() vim.fn.winrestview(view) end) end
 end
 
@@ -426,9 +446,10 @@ local function types_of(e, name)
 end
 
 local function render()
-  local buf = ui_buf
-  if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
+  if not ui_buf or not vim.api.nvim_buf_is_valid(ui_buf) then return end
   local e = S.history[S.idx]
+  swap(e and not e.pending and not e.error and (S.view == "body" or S.view == "all") and "body" or "other")
+  local buf = ui_buf
   local head, lines, folds, ft, nh = {}, {}, nil, "text", 0
   if not e then
     lines = { "No responses" }
@@ -529,50 +550,53 @@ local function cancel()
   end
 end
 
-local function open_ui()
-  if not ui_buf or not vim.api.nvim_buf_is_valid(ui_buf) then
-    ui_buf, shown = vim.api.nvim_create_buf(false, true), {}
-    vim.api.nvim_buf_set_name(ui_buf, "pollen://response")
-    vim.bo[ui_buf].bufhidden = "hide"
-    vim.bo[ui_buf].undolevels = -1 -- else undo keeps every body ever shown
-    vim.bo[ui_buf].shiftwidth = 2 -- indent folds step by the JSON indent
-    local function map(lhs, fn, desc) vim.keymap.set("n", lhs, fn, { buffer = ui_buf, desc = desc }) end
-    for k, v in pairs(views) do map(k, function() S.view = v; render() end, "Show " .. v) end
-    map("]", function() S.idx = math.min(S.idx + 1, #S.history); render() end, "Next response")
-    map("[", function() S.idx = math.max(S.idx - 1, math.min(1, #S.history)); render() end, "Previous response")
-    map("X", function() S.history, S.idx = {}, 0; render() end, "Clear responses history")
-    map("q", function()
-      -- last window can't close (E444): swap to the alternate buffer instead
-      if not pcall(vim.api.nvim_win_close, 0, false) then
-        vim.cmd(vim.fn.buflisted(vim.fn.bufnr("#")) == 1 and "buffer #" or "enew")
-      end
-    end, "Close")
-    map("<C-c>", cancel, "Interrupt requests")
-    map("F", function()
-      local e = S.history[S.idx]
-      if not e or e.pending or e.error then return end
-      vim.ui.input({ prompt = "JQ Filter: ", default = e.jq or "." }, function(f)
-        if f == nil then return end
-        M.jq(e, f, function()
-          if S.history[S.idx] ~= e then return end -- moved on while jq ran
-          S.view = "body"
-          render()
-        end)
-        if S.filters[e] then render() end
+function new_buf(group)
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.api.nvim_buf_set_name(buf, group == "body" and "pollen://response" or "pollen://response/view")
+  vim.bo[buf].bufhidden = "hide"
+  vim.bo[buf].undolevels = -1 -- else undo keeps every body ever shown
+  vim.bo[buf].shiftwidth = 2 -- indent folds step by the JSON indent
+  local function map(lhs, fn, desc) vim.keymap.set("n", lhs, fn, { buffer = buf, desc = desc }) end
+  for k, v in pairs(views) do map(k, function() S.view = v; render() end, "Show " .. v) end
+  map("]", function() S.idx = math.min(S.idx + 1, #S.history); render() end, "Next response")
+  map("[", function() S.idx = math.max(S.idx - 1, math.min(1, #S.history)); render() end, "Previous response")
+  map("X", function() S.history, S.idx = {}, 0; render() end, "Clear responses history")
+  map("q", function()
+    -- last window can't close (E444): swap to the alternate buffer instead
+    if not pcall(vim.api.nvim_win_close, 0, false) then
+      vim.cmd(vim.fn.buflisted(vim.fn.bufnr("#")) == 1 and "buffer #" or "enew")
+    end
+  end, "Close")
+  map("<C-c>", cancel, "Interrupt requests")
+  map("F", function()
+    local e = S.history[S.idx]
+    if not e or e.pending or e.error then return end
+    vim.ui.input({ prompt = "JQ Filter: ", default = e.jq or "." }, function(f)
+      if f == nil then return end
+      M.jq(e, f, function()
+        if S.history[S.idx] ~= e then return end -- moved on while jq ran
+        S.view = "body"
+        render()
       end)
-    end, "Toggle jq filter")
-    map("Y", "<cmd>%y +<cr>", "Copy the whole view to the clipboard")
-    map("<CR>", function()
-      local e = S.history[S.idx]
-      if not e or not vim.api.nvim_buf_is_valid(e.buf) then return end
-      local w = vim.fn.bufwinid(e.buf)
-      if w == -1 then vim.cmd("wincmd p | buffer " .. e.buf) else vim.api.nvim_set_current_win(w) end
-      vim.api.nvim_win_set_cursor(0, { e.line, 0 })
-    end, "Jump to request")
-    map("?", function()
-      vim.notify("B body · H headers · A all · V verbose · S stats · O script output · T TypeScript types\nY copy the view to the clipboard · yip copy one block (one interface in T) · F jq filter\nza toggle fold · zR open all · zM close all\n[ ] history · X clear · <CR> jump to request · <C-c> cancel · q close")
-    end, "Help")
-  end
+      if S.filters[e] then render() end
+    end)
+  end, "Toggle jq filter")
+  map("Y", "<cmd>%y +<cr>", "Copy the whole view to the clipboard")
+  map("<CR>", function()
+    local e = S.history[S.idx]
+    if not e or not vim.api.nvim_buf_is_valid(e.buf) then return end
+    local w = vim.fn.bufwinid(e.buf)
+    if w == -1 then vim.cmd("wincmd p | buffer " .. e.buf) else vim.api.nvim_set_current_win(w) end
+    vim.api.nvim_win_set_cursor(0, { e.line, 0 })
+  end, "Jump to request")
+  map("?", function()
+    vim.notify("B body · H headers · A all · V verbose · S stats · O script output · T TypeScript types\nY copy the view to the clipboard · yip copy one block (one interface in T) · F jq filter\nza toggle fold · zR open all · zM close all\n[ ] history · X clear · <CR> jump to request · <C-c> cancel · q close")
+  end, "Help")
+  return buf
+end
+
+local function open_ui()
+  if not ui_buf or not vim.api.nvim_buf_is_valid(ui_buf) then swap("body") end
   if vim.fn.bufwinid(ui_buf) == -1 then
     local cur = vim.api.nvim_get_current_win()
     vim.cmd(config.get().split)
