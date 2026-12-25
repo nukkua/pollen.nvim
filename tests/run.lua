@@ -185,7 +185,7 @@ test("parse_doc: names; parse_block: special lines inside a body", function()
 end)
 
 -- end to end: a throwaway server on localhost, a real curl
-local function serve(handler)
+local function serve(handler, keep_open)
   local srv = vim.uv.new_tcp()
   srv:bind("127.0.0.1", 0)
   srv:listen(8, function()
@@ -200,8 +200,8 @@ local function serve(handler)
       local len = tonumber(head:lower():match("content%-length: (%d+)")) or 0
       if #rest < len then return end
       local body = handler(head, rest)
-      c:write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"):format(#body, body),
-        function() c:close() end)
+      c:write(("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"):format(#body, head:match("^HEAD ") and "" or body),
+        function() if not keep_open then c:close() end end)
     end)
   end)
   return srv, srv:getsockname().port
@@ -264,6 +264,87 @@ test("send: end to end through curl (headers via -K, body via stdin, named respo
   eq(vim.uv.fs_stat(data .. "/cookies.txt").mode % 512, 384) -- 0600
 end)
 
+for name, body in pairs({ ["without a body"] = {}, ["with a body"] = { "", "hello" } }) do
+  test("send: HEAD " .. name .. " does not wait for the body Content-Length announces", function()
+    local got
+    local srv, port = serve(function(_, rest) got = rest; return "{}" end, true)
+    vim.cmd("enew!")
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, vim.list_extend({ ("HEAD http://127.0.0.1:%d/"):format(port) }, body))
+    pollen.run()
+    local S = pollen._state
+    assert(vim.wait(5000, function() return not S.history[#S.history].pending end), "timed out")
+    srv:close()
+    local e = S.history[#S.history]
+    assert(not e.error, e.error)
+    eq({ e.status, e.body, t.header(e.headers, "Content-Length"), got }, { "HTTP/1.1 200 OK", "", "2", body[2] or "" })
+  end)
+end
+
+test("send: a request cancelled during `# @delay` is not sent", function()
+  local hits = 0
+  local srv, port = serve(function() hits = hits + 1; return "{}" end)
+  local S = pollen._state
+  S.history, S.idx = {}, 0
+  vim.cmd("enew!")
+  local url = ("GET http://127.0.0.1:%d/"):format(port)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "# @delay 100", url, "X-A: 1" })
+  pollen.run()
+  vim.api.nvim_buf_call(vim.fn.bufnr("pollen://response"), function() vim.cmd("normal " .. vim.keycode("<C-c>")) end)
+  vim.wait(300)
+  eq({ hits, #S.history, S.history[1].error, S.history[1].pending }, { 0, 1, "Cancelled" })
+  -- a newer send replaces a waiting one
+  pollen.run()
+  pollen.run()
+  assert(vim.wait(5000, function() return not S.history[3].pending end), "timed out")
+  srv:close()
+  eq({ hits, S.history[2].error, S.history[3].error }, { 1, "Cancelled" })
+  S.history, S.idx = {}, 0
+end)
+
+test("run_all: only the last or the failed response is formatted and shown", function()
+  local srv, port = serve(function() return '{"n":1}' end)
+  local url = "GET http://127.0.0.1:" .. port
+  local S = pollen._state
+  local function run(lines)
+    S.history, S.idx, S.view = {}, 0, "body"
+    vim.cmd("enew")
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, lines)
+    pollen.run_all()
+    assert(vim.wait(10000, function() return #S.history == 2 and not S.history[2].pending end), vim.inspect(S.history))
+    return vim.api.nvim_buf_get_lines(vim.fn.bufnr("pollen://response"), 0, -1, false)
+  end
+  eq(run({ url, "###", url }), { "{", '  "n": 1', "}" })
+  eq({ S.history[1].lines, S.history[1].body }, { nil, '{"n":1}' })
+  assert(run({ url, "###", "# @curl-bad-flag", url, "###", url })[1]:find("^curl"))
+  eq(#S.history, 2) -- stopped at the failure
+  srv:close()
+end)
+
+test("send: a body over 1 MB does not wait for a 100-continue, the user's own Expect is kept", function()
+  local heads = {}
+  local srv, port = serve(function(head) heads[#heads + 1] = head; return "{}" end)
+  local file = vim.fn.tempname()
+  vim.fn.writefile({ ("x"):rep(2 ^ 20) }, file)
+  vim.cmd("enew!")
+  local url = ("POST http://127.0.0.1:%d/"):format(port)
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "###", url, "", "< " .. file,
+    "###", url, "Expect: 100-continue", "", "small",
+    "###", "# @curl-header Expect:", url, "", "< " .. file,
+    "###", "# @curl-expect100-timeout 0.6", url, "", "< " .. file })
+  local S = pollen._state
+  S.history, S.idx = {}, 0
+  pollen.run_all()
+  assert(vim.wait(10000, function() return #S.history == 4 and not S.history[4].pending end), "timed out: " .. #S.history)
+  srv:close()
+  local h = S.history
+  for _, e in ipairs(h) do assert(not e.error, e.error) end
+  assert(h[1].ms < 500, h[1].ms .. " ms")
+  assert(heads[2]:find("Expect: 100-continue", 1, true), heads[2])
+  assert(not heads[3]:find("Expect", 1, true), heads[3])
+  assert(h[4].ms >= 600, h[4].ms .. " ms") -- a longer wait can still be asked for
+  S.history, S.idx = {}, 0
+end)
+
 test("response view: folds and cursor survive switching between views", function()
   local S = pollen._state
   S.history, S.idx = { { method = "GET", url = "u", buf = 1, line = 1, body = '{"a":{"b":[1]},"c":2}', ms = 1, verbose = "v", stats = {},
@@ -300,6 +381,134 @@ test("response view: folds and cursor survive switching between views", function
   vim.api.nvim_win_close(win, true)
   S.history, S.idx = {}, 0
 end)
+
+test("response view: old bodies are not kept in undo", function()
+  local S, global = pollen._state, vim.go.undolevels
+  S.history, S.idx = { { method = "GET", url = "u", buf = 1, line = 1, body = '{"a":1}', ms = 1, verbose = "v", stats = {},
+    status = "HTTP/1.1 200 OK", headers = { { "Content-Type", "application/json" } } } }, 1
+  local function check()
+    pollen.types()
+    local buf = vim.fn.bufnr("pollen://response")
+    for _, k in ipairs({ "B", "H", "B", "T" }) do vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. k) end) end
+    eq(vim.bo[buf].undolevels, -1)
+    eq(#vim.fn.undotree(buf).entries, 0)
+    return buf
+  end
+  vim.api.nvim_buf_delete(check(), { force = true })
+  check() -- the recreated buffer too
+  eq(vim.go.undolevels, global)
+  local http = vim.api.nvim_create_buf(true, false)
+  vim.bo[http].filetype = "http"
+  eq(vim.bo[http].undolevels, vim.api.nvim_get_option_value("undolevels", { buf = 1 }))
+  S.history, S.idx = {}, 0
+end)
+
+test("response view: the body is formatted only by the views that show it", function()
+  local S = pollen._state
+  local e = { method = "GET", url = "u", buf = 1, line = 1, body = '{"a":[1]}', ms = 1, verbose = "v", stats = {},
+    status = "HTTP/1.1 200 OK", headers = { { "Content-Type", "application/json" } } }
+  S.history, S.idx = { e }, 1
+  pollen.types()
+  local buf = vim.fn.bufnr("pollen://response")
+  local function press(k) vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. k) end) end
+  for _, k in ipairs({ "H", "V", "S", "O", "T" }) do
+    press(k)
+    eq(e.lines, nil, k)
+  end
+  press("S")
+  eq(vim.bo[buf].filetype, "json")
+  press("B")
+  eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "{", '  "a": [', "    1", "  ]", "}" })
+  vim.api.nvim_win_close(vim.fn.bufwinid(buf), true)
+  S.history, S.idx = {}, 0
+end)
+
+if vim.fn.executable("jq") == 1 then
+  test("jq: runs in the background, only the newest result is kept, <C-c> stops it", function()
+    local S = pollen._state
+    local e = { method = "GET", url = "u", buf = 1, line = 1, body = '{"a":1}', ms = 1, verbose = "", stats = {},
+      status = "HTTP/1.1 200 OK", headers = {} }
+    S.history, S.idx = { e }, 1
+    pollen.types()
+    local buf = vim.fn.bufnr("pollen://response")
+    local input = vim.ui.input
+    local function filter(f)
+      vim.ui.input = function(_, cb) cb(f) end
+      vim.api.nvim_buf_call(buf, function() vim.cmd("normal F") end)
+      vim.ui.input = input
+    end
+    local function press(k) vim.api.nvim_buf_call(buf, function() vim.cmd("normal " .. vim.keycode(k)) end) end
+    local function idle() assert(vim.wait(5000, function() return not next(S.filters) end, 5), "jq still runs") end
+    local endless = "def f: f; f"
+
+    filter(endless)
+    local old = S.filters[e]
+    assert(old, "F waited for jq")
+    filter(".a")
+    idle()
+    eq({ e.filtered, e.jq, e.body }, { "1\n", ".a", '{"a":1}' })
+    eq(vim.api.nvim_buf_get_lines(buf, 0, 1, false), { "1" })
+    eq(old:wait(5000).signal, 15) -- the older one was killed
+    vim.wait(20)
+    eq(e.jq, ".a") -- and its late result ignored
+
+    -- <C-c> keeps the last result
+    filter(endless)
+    old = S.filters[e]
+    press("<C-c>")
+    eq(old:wait(5000).signal, 15)
+    vim.wait(20)
+    eq({ e.filtered, e.jq }, { "1\n", ".a" })
+
+    filter(".[")
+    idle()
+    assert(e.filtered:find("error", 1, true), e.filtered)
+    filter("")
+    eq({ e.filtered, e.jq }, {})
+
+    -- history cleared while it runs
+    filter("[limit(100000; repeat(1))] | length")
+    press("X")
+    idle()
+    vim.wait(20)
+    eq(vim.api.nvim_buf_get_lines(buf, 0, -1, false), { "No responses" })
+    vim.api.nvim_win_close(vim.fn.bufwinid(buf), true)
+  end)
+
+  test("# @jq: done before the next request starts, <C-c> stops the queue, `>>` gets the raw body", function()
+    local S = pollen._state
+    S.history, S.idx = {}, 0
+    local first -- the filtered body of request 1 when request 2 arrived
+    local hits = 0
+    local srv, port = serve(function(head)
+      hits = hits + 1
+      if head:find("/two", 1, true) then first = S.history[1].filtered end
+      return '{"a":1}'
+    end)
+    local dir = vim.fn.tempname()
+    vim.fn.mkdir(dir, "p")
+    vim.cmd("edit " .. dir .. "/jq.http")
+    local url = "GET http://127.0.0.1:" .. port
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "### one", "# @jq .a", url .. "/one", "", ">> ./raw.json", "### two", url .. "/two" })
+    pollen.run_all()
+    assert(vim.wait(10000, function() return S.history[2] and not S.history[2].pending end, 5), vim.inspect(S.history))
+    eq(first, "1\n")
+    eq(vim.fn.readfile(dir .. "/raw.json"), { '{"a":1}' })
+
+    S.history, S.idx = {}, 0
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "### one", "# @jq def f: f; f", url .. "/one", "### two", url .. "/two" })
+    pollen.run_all()
+    assert(vim.wait(10000, function() return next(S.filters) ~= nil end, 5), "jq never started")
+    vim.api.nvim_buf_call(vim.fn.bufnr("pollen://response"), function() vim.cmd("normal " .. vim.keycode("<C-c>")) end)
+    vim.wait(200)
+    srv:close()
+    eq({ #S.history, hits, S.history[1].filtered, next(S.filters) }, { 1, 3 })
+    eq(vim.api.nvim_buf_get_lines(vim.fn.bufnr("pollen://response"), 0, 2, false), { "{", '  "a": 1' }) -- the raw body
+    S.history, S.idx = {}, 0
+  end)
+else
+  print("SKIP jq: not installed")
+end
 
 print(("%d tests, %d failed"):format(n, fails))
 os.exit(fails == 0 and 0 or 1)

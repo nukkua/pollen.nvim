@@ -13,6 +13,7 @@ local S = {
   runtime = {}, -- vars set by @env-json-key / @env-header-key / @prompt
   env = "default",
   job = nil, queue = nil,
+  filters = {}, -- history entry -> its running jq; not in `job`, `F` works while a request runs
 }
 local function jar() return vim.fs.normalize(config.get().data_dir) .. "/cookies.txt" end
 
@@ -443,8 +444,8 @@ local function render()
       ft = "json"
     elseif ct:match("html") then ft = "html"
     elseif ct:match("xml") then ft = "xml" end
-    -- pretty-print and split once per body, not on every view switch
-    if e.lines_src ~= body then
+    -- pretty-print and split once per body, and only for the views that show it
+    if (S.view == "body" or S.view == "all") and e.lines_src ~= body then
       e.lines_src, e.lines, e.folds = body, nil, nil
       if ft == "json" then
         local ok, obj = pcall(vim.json.decode, body)
@@ -452,7 +453,7 @@ local function render()
       end
       e.lines = e.lines or util.split_lines(body)
     end
-    if ft == "json" and not e.folds then ft = "text" end -- not JSON after all
+    if ft == "json" and e.lines_src == body and not e.folds then ft = "text" end -- not JSON after all
     local hl, w = { e.status }, 0
     for _, h in ipairs(e.headers) do w = math.max(w, #h[1]) end
     for _, h in ipairs(e.headers) do table.insert(hl, h[1] .. ":" .. (" "):rep(w - #h[1] + 1) .. h[2]) end
@@ -508,7 +509,7 @@ local function render()
       -- `%<` before the url: a narrow window truncates the url, never the status/time
       info = ("%%#Title#  %s %%#%s# %s %%#Comment# %d ms · %s%s  %%<%%#Normal#%s"):format(e.method,
         status_hl(e.status), (e.status or "error"):gsub("^HTTP/%S+ ", ""):gsub("%%", "%%%%"),
-        e.ms or 0, size, e.post_pending and " · ⏳ script" or "", (e.url:gsub("%%", "%%%%")))
+        e.ms or 0, size, e.post_pending and " · ⏳ script" or S.filters[e] and " · ⏳ jq" or "", (e.url:gsub("%%", "%%%%")))
     end
     vim.wo[win].winbar = table.concat(tabs) .. info .. ("%=[" .. S.idx .. "/" .. #S.history .. "] ? help")
   end
@@ -516,6 +517,10 @@ end
 
 local function cancel()
   S.queue = nil
+  for e, job in pairs(S.filters) do
+    job:kill("sigterm")
+    S.filters[e] = nil
+  end
   if S.job then return S.job:kill("sigterm") end
   local e = S.history[S.idx]
   if e and e.pending then -- still waiting on auth
@@ -529,6 +534,7 @@ local function open_ui()
     ui_buf, shown = vim.api.nvim_create_buf(false, true), {}
     vim.api.nvim_buf_set_name(ui_buf, "pollen://response")
     vim.bo[ui_buf].bufhidden = "hide"
+    vim.bo[ui_buf].undolevels = -1 -- else undo keeps every body ever shown
     vim.bo[ui_buf].shiftwidth = 2 -- indent folds step by the JSON indent
     local function map(lhs, fn, desc) vim.keymap.set("n", lhs, fn, { buffer = ui_buf, desc = desc }) end
     for k, v in pairs(views) do map(k, function() S.view = v; render() end, "Show " .. v) end
@@ -547,9 +553,12 @@ local function open_ui()
       if not e or e.pending or e.error then return end
       vim.ui.input({ prompt = "JQ Filter: ", default = e.jq or "." }, function(f)
         if f == nil then return end
-        M.jq(e, f)
-        S.view = "body"
-        render()
+        M.jq(e, f, function()
+          if S.history[S.idx] ~= e then return end -- moved on while jq ran
+          S.view = "body"
+          render()
+        end)
+        if S.filters[e] then render() end
       end)
     end, "Toggle jq filter")
     map("Y", "<cmd>%y +<cr>", "Copy the whole view to the clipboard")
@@ -574,12 +583,22 @@ end
 
 ---------------------------------------------------------------- sending
 
--- filter the shown body through jq (the raw body stays for chaining / >> file)
-function M.jq(e, filter)
-  if not filter or filter == "" then e.filtered, e.jq = nil, nil; return end
-  if vim.fn.executable("jq") == 0 then e.filtered = "jq is not installed"; return end
-  local res = vim.system({ "jq", filter }, { text = true, stdin = e.body }):wait()
-  e.filtered, e.jq = res.code == 0 and res.stdout or res.stderr, filter
+-- filter the shown body through jq without blocking (the raw body stays for chaining / >> file).
+-- cb() always runs; a filter stopped by <C-c>, a new send or a newer filter leaves `e` as it was
+function M.jq(e, filter, cb)
+  if S.filters[e] then S.filters[e]:kill("sigterm") end
+  S.filters[e] = nil
+  if not filter or filter == "" then e.filtered, e.jq = nil, nil; return cb() end
+  if vim.fn.executable("jq") == 0 then e.filtered = "jq is not installed"; return cb() end
+  local job
+  job = vim.system({ "jq", filter }, { text = true, stdin = e.body }, vim.schedule_wrap(function(res)
+    if S.filters[e] == job then
+      S.filters[e] = nil
+      e.filtered, e.jq = res.code == 0 and res.stdout or res.stderr, filter
+    end
+    cb()
+  end))
+  S.filters[e] = job
 end
 
 -- run scripts one after another without blocking; S.job holds the running node process so
@@ -619,7 +638,7 @@ local function finish(req, e, res, dir, done)
     e.error = "Cancelled"
     return done(false)
   end
-  if res.code ~= 0 then
+  if res.code ~= 0 and not (res.code == 63 and req.method == "HEAD") then -- 63: see --max-filesize in send_req
     e.error = (res.stderr or ""):match("(curl: [^\n]*)%s*$") or ("curl exited " .. res.code)
     return done(false)
   end
@@ -646,7 +665,6 @@ end
 
 -- rest of finish(), after post-request scripts ran
 function after(req, e, done)
-  if req.meta.jq then M.jq(e, req.meta.jq) end
   local ok, obj = false, nil
   if #req.meta.json_key > 0 then ok, obj = pcall(vim.json.decode, e.body) end
   for _, k in ipairs(req.meta.json_key) do
@@ -663,7 +681,7 @@ function after(req, e, done)
       if f then f:write(e.body); f:close() end
     end
   end
-  return done(true)
+  return M.jq(e, req.meta.jq, function() done(true) end)
 end
 
 local function send(blocks, buf)
@@ -729,9 +747,10 @@ local function send(blocks, buf)
       e.pending, e.status, e.verbose, e.stats = nil, "SCRIPT", "", {}
       e.ms = math.floor((vim.uv.hrtime() - t0) / 1e6)
       e.body = result or table.concat(logs, "\n")
-      if r.meta.jq then M.jq(e, r.meta.jq) end
-      render()
-      return step()
+      return M.jq(e, r.meta.jq, function()
+        render()
+        step()
+      end)
     end
     local ok, req = pcall(build, r, doc.vars, dir, req_vars)
     if not ok then
@@ -748,16 +767,26 @@ local function send(blocks, buf)
     -- headers and credentials go through a 0600 config file, not argv (visible in `ps`)
     local cfg = (#req.headers > 0 or req.user) and util.curl_config(req.headers, req.user)
     if cfg then vim.list_extend(cmd, { "-K", cfg }) end
-    if req.body then vim.list_extend(cmd, { "--data-binary", "@-" }) end
+    -- over 1 MB curl asks first (Expect: 100-continue) and waits 1 s for servers that never answer
+    if req.body then vim.list_extend(cmd, { "--data-binary", "@-", "--expect100-timeout", "0.05" }) end
+    -- `-X HEAD` alone waits for a body that never comes. curl refuses -I with a body: there, stop at the headers (exit 63)
+    -- shortcut: still waits when the response has no Content-Length or one of 1, until curl takes -I with a body
+    if req.method == "HEAD" then vim.list_extend(cmd, req.body and { "--max-filesize", "1" } or { "-I" }) end
     vim.list_extend(cmd, req.curl)
     local t = vim.uv.hrtime()
     local function go()
+      if S.queue ~= queue then -- cancelled (<C-c> or a newer send) during `# @delay`
+        if cfg then os.remove(cfg) end
+        e.pending, e.error = nil, "Cancelled"
+        return render()
+      end
       S.job = vim.system(cmd, { text = false, stdin = req.body }, vim.schedule_wrap(function(res)
         if cfg then os.remove(cfg) end
         S.job = nil
         e.ms = math.floor((vim.uv.hrtime() - t) / 1e6)
         finish(req, e, res, dir, function(fine)
-          render()
+          -- step() shows the next request at once: formatting this response first is wasted
+          if not (fine and S.queue == queue and queue[1]) then render() end
           if fine then step() elseif S.queue == queue then S.queue = nil end
         end)
       end))
